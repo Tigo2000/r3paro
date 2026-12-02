@@ -105,6 +105,22 @@ and macOS). To use an `hp3` somewhere else, add `"EnginePath": "<path to hp3>"` 
 
 Its tests: `cd apps/launcher` and `dotnet test` (they must run from that folder; CI runs them on all three systems).
 
+### Linux (native)
+
+On Linux with SDL3 development files installed (`sdl3` on Arch), build the desktop engine with stable Rust:
+
+```sh
+cargo build --locked --release -p hp3
+target/release/hp3 "/path/to/HP3"
+```
+
+Linux uses the system SDL3 library through pkg-config. Vulkan graphics and SDL3 audio run natively; Wine is not required.
+The engine starts at the main menu specified by the game's `Default.ini`. Press Enter to skip cutscenes.
+
+If using the Windows binary through Wine instead, pass a Windows-style game-data path such as
+`Z:\home\user\Games\HP3`. A Unix-style `/home/user/...` argument can let package enumeration succeed while
+configuration loading fails, leaving the level running without a player controller.
+
 ### 3. Android
 
 On Android the engine is part of [Flipendo Droid](https://github.com/Ihor-Ihorevych/flipendo-droid), which brings the touch
