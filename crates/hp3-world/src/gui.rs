@@ -370,7 +370,16 @@ fn draw_component(vm: &mut Vm<'_>, o: ObjId, canvas_obj: ObjId, screen: Screen, 
             let caption = get(vm, o, "Caption").as_str().to_string();
             let font_name = get(vm, o, "TextFont").as_str().to_string();
             if let Some(font) = menu_font(vm, &font_name, screen.w) {
-                let color = color_of(&get(vm, o, "TextColor"));
+                let mut color = color_of(&get(vm, o, "TextColor"));
+                // The tabbed menus use pale parchment. Generic GUILabel defaults are white;
+                // keep explicitly coloured labels, but give neutral light labels readable ink.
+                // Local accessibility adjustment; NOT verified against GUI.dll.
+                if top_page(vm).is_some_and(|p| is_a(vm, p, "HPPageMainMenu"))
+                    && color[..3].iter().all(|&c| c >= 180)
+                    && color[0].abs_diff(color[1]) < 20 && color[1].abs_diff(color[2]) < 20
+                {
+                    color = [40, 28, 16, color[3]];
+                }
                 let just = get(vm, o, "TextAlign").as_byte();
                 draw_text(vm, font, &caption, r, just, color);
             }
@@ -449,6 +458,35 @@ pub fn render(vm: &mut Vm<'_>, canvas_obj: ObjId, width: u32, height: u32) {
     }
     for c in late {
         draw_component(vm, c, canvas_obj, screen, 1, &mut Vec::new());
+    }
+}
+
+/// GUI timers keep running while the world is paused (the Input page blinks the
+/// binding being edited). From the shipped Timer fields/scripts; NOT verified
+/// against GUI.dll.
+pub fn tick(vm: &mut Vm<'_>, dt: f32) {
+    let Some(page) = top_page(vm) else { return };
+    let mut pending = vec![page];
+    let mut seen = Vec::new();
+    while let Some(o) = pending.pop() {
+        if seen.contains(&o) { continue; }
+        seen.push(o);
+        if let Value::Array(children) = get(vm, o, "Controls") {
+            pending.extend(children.iter().filter_map(Value::as_obj));
+        }
+        let interval = get(vm, o, "TimerInterval").as_float();
+        if interval <= 0.0 { continue; }
+        let remaining = get(vm, o, "TimerCountdown").as_float() - dt;
+        if remaining > 0.0 {
+            set(vm, o, "TimerCountdown", Value::Float(remaining));
+        } else {
+            if get(vm, o, "bTimerRepeat").as_bool() {
+                set(vm, o, "TimerCountdown", Value::Float(interval));
+            } else {
+                set(vm, o, "TimerInterval", Value::Float(0.0));
+            }
+            call_method(vm, o, "Timer");
+        }
     }
 }
 
@@ -556,6 +594,12 @@ pub fn mouse_button(vm: &mut Vm<'_>, pressed: bool) {
     }
     let Some(over) = over else { return };
     if pressed {
+        // Focus must reach the owning page before its key delegate runs. Binding buttons
+        // start polling on a mouse press; the matching release must not bind LeftMouse.
+        call_method_with(vm, over, "SetFocus", &mut [Value::Object(None)]);
+        if key(vm, 1, 1, 0.0) {
+            return;
+        }
         set(vm, over, "MenuState", Value::Byte(MSAT_PRESSED));
         call_delegate(vm, over, "OnMousePressed", &mut [Value::Object(Some(over)), Value::Bool(false)]);
         // A slider jumps to where it was pressed.
@@ -682,7 +726,22 @@ pub fn key(vm: &mut Vm<'_>, key: u8, action: u8, delta: f32) -> bool {
         }
     }
     let mut args = [Value::Byte(key), Value::Byte(action), Value::Float(delta)];
-    call_delegate(vm, page, "OnKeyEvent", &mut args).as_bool()
+    // Key binding delegates live on the focused buttons, not on the page. Bubble
+    // through their owners, but never send input to a control on an older page.
+    let gui = world(vm).viewport.gui.unwrap();
+    let mut chain = Vec::new();
+    let mut at = get(vm, gui, "FocusedControl").as_obj();
+    for _ in 0..16 {
+        let Some(o) = at else { break };
+        if chain.contains(&o) { break; }
+        chain.push(o);
+        if o == page { break; }
+        at = get(vm, o, "MenuOwner").as_obj();
+    }
+    if chain.last() != Some(&page) {
+        chain = vec![page];
+    }
+    chain.into_iter().any(|o| call_delegate(vm, o, "OnKeyEvent", &mut args).as_bool())
 }
 
 fn arg_f(a: &[Value], i: usize) -> Option<f32> {
@@ -717,6 +776,14 @@ fn actual(vm: &mut Vm<'_>, this: Option<ObjId>, a: &[Value], horizontal: bool, i
 }
 
 pub fn register(vm: &mut Vm<'_>) {
+    // From the shipped RestoreOriginalMapping script and DefUser.ini; NOT verified
+    // against Core.dll. DefUser.ini is independent of the player's overrides.
+    vm.register("Object.GetIniEntry", |vm, _this, a| {
+        let section = a.first().map_or("", Value::as_str);
+        let key = a.get(1).map_or("", Value::as_str);
+        let file = a.get(2).map_or("", Value::as_str);
+        Ok(Value::Str(world(vm).config.get_in(file, section, key).unwrap_or_default().to_string()))
+    });
     vm.register("GUIMultiComponent.InitializeControls", |vm, this, _a| {
         let Some(o) = this else { return Ok(Value::Empty) };
         let Some(class) = vm.db.objects.get(o).class else { return Ok(Value::Empty) };
@@ -785,7 +852,22 @@ pub fn register(vm: &mut Vm<'_>) {
         Ok(Value::Str(format!("{}x{}", w.max(640), h.max(480))))
     });
     vm.register("GUIController.GetMainMenuClass", |_vm, _this, _a| Ok(Value::Str("HGame.HPPageFrontend".into())));
-    for name in ["GUIController.ResetKeyboard", "GUIController.MouseEmulation", "GUIController.GetMapList", "GUIComponent.SetTimer", "GUIComponent.KillTimer"] {
+    // From GUIComponent's shipped timer properties; NOT yet verified against GUI.dll.
+    vm.register("GUIComponent.SetTimer", |vm, this, a| {
+        if let Some(o) = this {
+            let interval = a.first().map_or(0.0, Value::as_float).max(0.0);
+            set(vm, o, "TimerInterval", Value::Float(interval));
+            set(vm, o, "TimerCountdown", Value::Float(interval));
+            set(vm, o, "bTimerRepeat", Value::Bool(a.get(1).is_some_and(Value::as_bool)));
+        }
+        Ok(Value::Empty)
+    });
+    // From GUIComponent's shipped timer properties; NOT yet verified against GUI.dll.
+    vm.register("GUIComponent.KillTimer", |vm, this, _a| {
+        if let Some(o) = this { set(vm, o, "TimerInterval", Value::Float(0.0)); }
+        Ok(Value::Empty)
+    });
+    for name in ["GUIController.ResetKeyboard", "GUIController.MouseEmulation", "GUIController.GetMapList"] {
         vm.register(name, |_vm, _this, _a| Ok(Value::Empty));
     }
     // Saved games and language: no saves yet; the configured language.

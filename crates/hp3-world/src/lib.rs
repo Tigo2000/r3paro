@@ -1158,6 +1158,7 @@ fn count_down_travel(vm: &mut Vm<'_>, li: ObjId, dt: f32) {
 }
 
 pub fn tick(vm: &mut Vm<'_>, dt: f32) {
+    gui::tick(vm, dt);
     // The step is scaled by the level's time dilation; while someone has paused the game only the menus run, and a level
     // switch still happens (a pause page's "leave" asks for one while the game is paused).
     let dilation = world(vm).level_info.map(|li| get(vm, li, "TimeDilation").as_float()).filter(|d| *d > 0.0).unwrap_or(1.0);

@@ -8,6 +8,24 @@ use crate::levelmenu::{pixel, text};
 
 const LABEL: &str = "QUIDDITCH";
 
+/// Tabbed menus use this corner for Back. Only the main front end has room.
+pub fn visible(top_menu: Option<&str>) -> bool {
+    top_menu.is_some_and(|c| c.eq_ignore_ascii_case("HPPageFrontend"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_leaves_back_buttons_accessible() {
+        assert!(visible(Some("HPPageFrontend")));
+        for page in [None, Some("Tab_OptionsInput"), Some("Tab_OptionsSoundVid"), Some("Tab_OptionsAdvanced"), Some("HPPageExit")] {
+            assert!(!visible(page));
+        }
+    }
+}
+
 /// The button's rectangle (x, y, w, h) in render pixels and the font scale it is drawn at: a wide, thumb-sized box in the bottom-left
 /// corner (the menu's own buttons sit in the middle and on the right).
 fn layout(width: u32, height: u32) -> ([f32; 4], f32) {

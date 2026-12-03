@@ -181,26 +181,64 @@ fn key_name(sc: Scancode) -> Option<String> {
         Scancode::Kp8 => "NumPad8".into(),
         Scancode::Kp9 => "NumPad9".into(),
         Scancode::Delete => "Delete".into(),
+        Scancode::Minus => "Minus".into(),
+        Scancode::Equals => "Equals".into(),
+        Scancode::LeftBracket => "LeftBracket".into(),
+        Scancode::RightBracket => "RightBracket".into(),
+        Scancode::Backslash => "Backslash".into(),
+        Scancode::Semicolon => "Semicolon".into(),
+        Scancode::Apostrophe => "SingleQuote".into(),
+        Scancode::Grave => "Tilde".into(),
+        Scancode::Comma => "Comma".into(),
+        Scancode::Period => "Period".into(),
+        Scancode::Slash => "Slash".into(),
+        Scancode::Pause => "Pause".into(),
+        Scancode::CapsLock => "CapsLock".into(),
+        Scancode::NumLockClear => "NumLock".into(),
+        Scancode::ScrollLock => "ScrollLock".into(),
+        Scancode::KpMultiply => "GreyStar".into(),
+        Scancode::KpPlus => "GreyPlus".into(),
+        Scancode::KpMinus => "GreyMinus".into(),
+        Scancode::KpPeriod => "NumPadPeriod".into(),
+        Scancode::KpDivide => "GreySlash".into(),
         _ if name.len() == 1 => name.to_ascii_uppercase(),
         _ if name.starts_with('F') && name[1..].parse::<u8>().is_ok() => name.to_string(),
         _ => return None,
     })
 }
 
-/// Unreal key codes of the keys menus use.
+/// Unreal key codes for navigation and the Input menu's binding capture.
 fn menu_key(sc: Scancode) -> Option<u8> {
-    Some(match sc {
-        Scancode::Return | Scancode::KpEnter => 0x0d,
-        Scancode::Escape | Scancode::AcBack => 0x1b,
-        Scancode::Space => 0x20,
-        Scancode::Left => 0x25,
-        Scancode::Up => 0x26,
-        Scancode::Right => 0x27,
-        Scancode::Down => 0x28,
-        Scancode::Tab => 0x09,
-        Scancode::Backspace => 0x08,
-        _ => return None,
-    })
+    // Keep menu navigation independent of the phone's gameplay arrow-to-WASD remap.
+    match sc {
+        Scancode::AcBack => return Some(0x1b),
+        Scancode::Left => return Some(0x25),
+        Scancode::Up => return Some(0x26),
+        Scancode::Right => return Some(0x27),
+        Scancode::Down => return Some(0x28),
+        _ => {},
+    }
+    let name = key_name(sc)?;
+    (1..=255).find(|&code| hp3_world::input::key_name(code as u32).eq_ignore_ascii_case(&name))
+}
+
+#[cfg(test)]
+mod menu_key_tests {
+    use super::*;
+
+    #[test]
+    fn binding_capture_receives_letters_and_named_keys() {
+        for (sc, code) in [
+            (Scancode::W, b'W'), (Scancode::A, b'A'),
+            (Scancode::S, b'S'), (Scancode::D, b'D'),
+            (Scancode::Space, 32), (Scancode::Return, 13),
+            (Scancode::LShift, 16), (Scancode::RCtrl, 17),
+            (Scancode::Kp8, 104), (Scancode::LeftBracket, 219),
+            (Scancode::Escape, 27), (Scancode::Up, 38),
+        ] {
+            assert_eq!(menu_key(sc), Some(code), "{sc:?}");
+        }
+    }
 }
 
 fn mouse_name(b: MouseButton) -> Option<&'static str> {
@@ -683,12 +721,10 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
         }
         let captain_near = !in_menu && !settings_view.open && !captain_talk.open && !match_running && hp3_world::quidditch::captain::near(&mut vm);
         platform::set_captain_near(captain_near);
-        // The QUIDDITCH button is on the front-end menu and on the in-game menu (its tabbed pages), while no match runs and the
-        // Settings view is shut.
-        let quid_button = in_menu && !settings_view.open && hp3_world::world(&mut vm).quidditch.is_none() && {
-            let front = hp3_world::quidditch::menu::front_end_map(&mut vm);
-            front.eq_ignore_ascii_case(&current_map) || hp3_world::gui::top_menu_class(&mut vm).is_some_and(|c| c.starts_with("Tab_"))
-        };
+        // Only the main front end has room for this shortcut. Tabbed menus have a
+        // Back button in the same corner; F12 still offers Quidditch from in-game.
+        let quid_button = in_menu && !settings_view.open && hp3_world::world(&mut vm).quidditch.is_none()
+            && quidbutton::visible(hp3_world::gui::top_menu_class(&mut vm).as_deref());
         let status = settings_status(&mut vm, &current_map);
         // Window coordinates to the render target's pixels (the mouse and a finger).
         let pixel_scale = width as f32 / window.size().0.max(1) as f32;
@@ -876,6 +912,11 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
                 }
                 Event::MouseButtonDown { mouse_btn: MouseButton::Left, .. } if in_menu => hp3_world::gui::mouse_button(&mut vm, true),
                 Event::MouseButtonUp { mouse_btn: MouseButton::Left, .. } if in_menu => hp3_world::gui::mouse_button(&mut vm, false),
+                Event::MouseButtonDown { mouse_btn, .. } if in_menu => {
+                    let code = match mouse_btn { MouseButton::Right => Some(2), MouseButton::Middle => Some(4), _ => None };
+                    if let Some(code) = code { hp3_world::gui::key(&mut vm, code, 1, 0.0); }
+                }
+                Event::MouseButtonUp { .. } if in_menu => {},
                 // Escape opens the game's menu; Shift+Escape leaves the program.
                 Event::KeyDown { keycode: Some(Keycode::Escape), keymod, .. }
                     if keymod.intersects(sdl3::keyboard::Mod::LSHIFTMOD | sdl3::keyboard::Mod::RSHIFTMOD) =>

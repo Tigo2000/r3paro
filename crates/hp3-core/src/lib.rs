@@ -77,7 +77,7 @@ impl Config {
             for path in entries.flatten().map(|e| e.path()) {
                 let is_ini = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ini"));
                 let stem = path.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-                if is_ini && !matches!(stem.as_str(), "default" | "user" | "defuser" | "defunrealed" | "hp3-settings") {
+                if is_ini && !matches!(stem.as_str(), "default" | "user" | "defunrealed" | "hp3-settings") {
                     if let Ok(i) = Ini::load(&path) {
                         named.insert(stem, i);
                     }
@@ -103,7 +103,8 @@ impl Config {
     /// A value from the ini file a class's `config(File)` names. `System` (and no name) is the main
     /// configuration; any other name is that file of the System folder.
     pub fn get_in(&self, file: &str, section: &str, key: &str) -> Option<&str> {
-        match file.to_ascii_lowercase().as_str() {
+        let file = file.to_ascii_lowercase();
+        match file.strip_suffix(".ini").unwrap_or(&file) {
             "" | "none" | "system" | "user" | "default" => self.get(section, key),
             f => self.named.get(f).and_then(|i| i.get(section, key)),
         }
@@ -187,6 +188,20 @@ mod tests {
         let c = Config::load(&root);
         assert_eq!(c.user.get("Engine.Input", "Space"), Some("Jump"));
         assert!(system.join("User.ini").is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn default_bindings_are_read_separately_from_player_overrides() {
+        let root = install("default-bindings");
+        let system = root.join("System");
+        std::fs::write(system.join("defuser.ini"), "[Engine.Input]\nW=MoveForward\nLeftMouse=Fire\n").unwrap();
+        std::fs::write(system.join("User.ini"), "[Engine.Input]\nW=Jump\n").unwrap();
+        std::fs::write(system.join("hp3-settings.ini"), "[Engine.Input]\nW=\nLeftMouse=TURNLEFT\n").unwrap();
+        let c = Config::load(&root);
+        assert_eq!(c.get("Engine.Input", "W"), Some(""));
+        assert_eq!(c.get_in("DefUser.ini", "Engine.Input", "W"), Some("MoveForward"));
+        assert_eq!(c.get_in("DEFUSER.INI", "engine.input", "leftmouse"), Some("Fire"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
