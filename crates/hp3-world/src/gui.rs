@@ -496,6 +496,7 @@ pub fn render(vm: &mut Vm<'_>, canvas_obj: ObjId, width: u32, height: u32) {
 /// binding being edited). From the shipped Timer fields/scripts; NOT verified
 /// against GUI.dll.
 pub fn tick(vm: &mut Vm<'_>, dt: f32) {
+    finish_options_exit(vm);
     let Some(page) = top_page(vm) else { return };
     let mut pending = vec![page];
     let mut seen = Vec::new();
@@ -518,6 +519,35 @@ pub fn tick(vm: &mut Vm<'_>, dt: f32) {
             }
             call_method(vm, o, "Timer");
         }
+    }
+}
+
+/// Compatibility repair for the shipped HPPageExit/HPPageMainMenu scripts; NOT
+/// verified against GUI.dll. Confirming Exit requests the front end through
+/// strGameMenuSave, but the options-only OnOpen returns before consuming it.
+fn finish_options_exit(vm: &mut Vm<'_>) {
+    let Some(pc) = world(vm).player else { return };
+    if !get(vm, pc, "bOptionsMenuOnly").as_bool()
+        || !get(vm, pc, "strGameMenuSave").as_str().eq_ignore_ascii_case("HGame.HPPageFrontEnd")
+    {
+        return;
+    }
+    let Some(page) = top_page(vm).filter(|&p| is_a(vm, p, "HPPageMainMenu")) else { return };
+    let Some(gui) = world(vm).viewport.gui else { return };
+    let previous_is_front = match get(vm, gui, "MenuStack") {
+        Value::Array(pages) => pages.iter().rev().nth(1).and_then(Value::as_obj).is_some_and(|p| is_a(vm, p, "HPPageFrontend")),
+        _ => false,
+    };
+    set(vm, pc, "bOptionsMenuOnly", Value::Bool(false));
+    set(vm, pc, "bMenuActive", Value::Bool(false));
+    // Consume the request just as the normal HPPageMainMenu.OnOpen does, so
+    // opening Options again does not immediately send the player back out.
+    set(vm, pc, "strGameMenuSave", Value::Str("HGame.Tab_Stats".into()));
+    call_method(vm, page, "StopMenuMusic");
+    if previous_is_front {
+        call_method_with(vm, gui, "CloseMenu", &mut [Value::Bool(false)]);
+    } else {
+        call_method_with(vm, gui, "ReplaceMenu", &mut [Value::Str("HGame.HPPageFrontend".into())]);
     }
 }
 
