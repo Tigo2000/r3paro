@@ -436,7 +436,9 @@ fn draw_component(vm: &mut Vm<'_>, o: ObjId, canvas_obj: ObjId, screen: Screen, 
                 style_draw(vm, style, state, r);
                 let text = get(vm, o, "TextStr").as_str().to_string();
                 if !text.is_empty() {
-                    style_text(vm, style, state, [r[0] + r[3] * 0.3, r[1], r[2] - r[3] * 0.3, r[3]], 0, &text, screen.w);
+                    let combo = get(vm, o, "MenuOwner").as_obj().is_some_and(|p| is_a(vm, p, "GUIComboBox"));
+                    let inset = r[3] * 0.3;
+                    style_text(vm, style, state, [r[0] + inset, r[1], r[2] - inset * 2.0, r[3]], if combo { 1 } else { 0 }, &text, screen.w);
                 }
             }
         } else if is_a(vm, o, "GUIList") {
@@ -1071,16 +1073,31 @@ fn list_rows(vm: &mut Vm<'_>, o: ObjId, count: usize) -> usize {
 }
 
 /// Extend the retail menu's five fixed display modes with the platform's modes.
-/// The wgpu renderer uses 32-bit colour; keep that selector accurate and readable.
+/// The wgpu renderer always uses 32-bit colour. Reuse that selector for window mode.
 fn prepare_video_options(vm: &mut Vm<'_>, page: ObjId) {
+    let mut initialized = false;
+    if let Some(label) = indexed(vm, page, "OptionLabel", 5).as_obj() {
+        set(vm, label, "Caption", Value::Str("Display Mode".into()));
+    }
     if let Some(combo) = get(vm, page, "cbColorDepth").as_obj()
         && let Some(list) = get(vm, combo, "List").as_obj()
     {
-        let colour = indexed(vm, page, "BitDepthText", 1).as_str().to_string();
-        if list_items(vm, list) != [colour.clone()] {
+        if list_items(vm, list) != ["Windowed", "Fullscreen"] {
             call_method(vm, list, "Clear");
-            call_method_with(vm, combo, "AddItem", &mut [Value::Str(colour.clone())]);
-            call_method_with(vm, combo, "SetText", &mut [Value::Str(colour)]);
+            for mode in ["Windowed", "Fullscreen"] {
+                call_method_with(vm, combo, "AddItem", &mut [Value::Str(mode.into())]);
+            }
+            initialized = true;
+        }
+        let text = get(vm, combo, "Edit").as_obj().map(|e| get(vm, e, "TextStr").as_str().to_string()).unwrap_or_default();
+        if initialized || !matches!(text.as_str(), "Windowed" | "Fullscreen") {
+            let mode = crate::display::mode_label(world(vm).display.current.fullscreen);
+            call_method_with(vm, combo, "SetText", &mut [Value::Str(mode.into())]);
+            initialized = true;
+        }
+        let hint = "Windowed uses the chosen window size. Fullscreen preserves the picture's proportions.";
+        if get(vm, combo, "Hint").as_str() != hint {
+            call_method_with(vm, combo, "SetHint", &mut [Value::Str(hint.into())]);
         }
     }
     if let Some(combo) = get(vm, page, "cbResolution").as_obj()
@@ -1098,6 +1115,12 @@ fn prepare_video_options(vm: &mut Vm<'_>, page: ObjId) {
             }
         }
         if added { call_method_with(vm, combo, "SetText", &mut [Value::Str(selected)]); }
+    }
+    if initialized {
+        call_method(vm, page, "GetSettings");
+        if let Some(apply) = get(vm, page, "btnApplyVideoChanges").as_obj() {
+            set(vm, apply, "bVisible", Value::Bool(false));
+        }
     }
 }
 

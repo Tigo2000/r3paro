@@ -1,7 +1,7 @@
 //! Display commands used by the shipped video options and confirmation scripts.
 //! NOT yet verified against Engine.dll; the platform applies queued mode changes.
 
-use hp3_script::{Value, Vm};
+use hp3_script::{ObjId, Value, Vm};
 use crate::{fire, get, gui, set, settings, world};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +35,9 @@ pub struct Display {
     pub modes: Vec<(u32, u32)>,
     pub pending: Option<Mode>,
     preview: bool,
+    /// Only the initial command of a confirmation uses the menu's mode choice;
+    /// Cancel and timeout must retain the original command's window/fullscreen suffix.
+    dialog: Option<ObjId>,
 }
 
 impl Default for Display {
@@ -45,6 +48,7 @@ impl Default for Display {
             modes: vec![(512, 384), (640, 480), (800, 600), (1024, 768), (1280, 720), (1280, 1024)],
             pending: None,
             preview: false,
+            dialog: None,
         }
     }
 }
@@ -77,11 +81,26 @@ pub fn console(vm: &mut Vm<'_>, verb: &str, args: &[&str]) -> Option<String> {
         }
         "isfullscreen" => Some(if world(vm).display.current.fullscreen { "True" } else { "False" }.into()),
         "setres" => {
-            if let Some(mode) = args.first().and_then(|s| Mode::parse(s, world(vm).display.current.fullscreen)) {
-                // Window sizes need not be fullscreen display modes (including the size restored on Cancel).
-                if !mode.fullscreen || world(vm).display.modes.contains(&(mode.width, mode.height)) {
-                    world(vm).display.pending = Some(mode);
+            if let Some(mut mode) = args.first().and_then(|s| Mode::parse(s, world(vm).display.current.fullscreen)) {
+                // The retail ApplyChanges script unconditionally appends 'f'. Use the
+                // explicit selector for the first command, while leaving its revert intact.
+                if let Some(dialog) = gui::top_menu(vm)
+                    && gui::top_menu_class(vm).as_deref() == Some("VideoChangeOK")
+                    && world(vm).display.dialog != Some(dialog)
+                {
+                    world(vm).display.dialog = Some(dialog);
+                    if let Some(page) = get(vm, dialog, "ParentPage").as_obj()
+                        && let Some(combo) = get(vm, page, "cbColorDepth").as_obj()
+                        && let Some(edit) = get(vm, combo, "Edit").as_obj()
+                    {
+                        match get(vm, edit, "TextStr").as_str() {
+                            "Windowed" => mode.fullscreen = false,
+                            "Fullscreen" => mode.fullscreen = true,
+                            _ => {},
+                        }
+                    }
                 }
+                world(vm).display.pending = Some(mode);
             }
             Some(String::new())
         }
@@ -104,6 +123,7 @@ pub fn applied(vm: &mut Vm<'_>, mode: Mode) {
         refresh_menu(vm);
         save(vm);
         world(vm).display.preview = false;
+        world(vm).display.dialog = None;
     }
 }
 
@@ -115,6 +135,10 @@ pub fn refresh_menu(vm: &mut Vm<'_>) {
     {
         let text = world(vm).display.current.resolution();
         fire(vm, combo, "SetText", &mut [Value::Str(text)]);
+        if let Some(selector) = get(vm, page, "cbColorDepth").as_obj() {
+            let mode = mode_label(world(vm).display.current.fullscreen);
+            fire(vm, selector, "SetText", &mut [Value::Str(mode.into())]);
+        }
         fire(vm, page, "GetSettings", &mut []);
         if let Some(apply) = get(vm, page, "btnApplyVideoChanges").as_obj() {
             set(vm, apply, "bVisible", Value::Bool(false));
@@ -128,8 +152,11 @@ pub fn save_confirmed(vm: &mut Vm<'_>) {
     {
         save(vm);
         world(vm).display.preview = false;
+        world(vm).display.dialog = None;
     }
 }
+
+pub fn mode_label(fullscreen: bool) -> &'static str { if fullscreen { "Fullscreen" } else { "Windowed" } }
 
 fn save(vm: &mut Vm<'_>) {
     let mode = world(vm).display.current.command();

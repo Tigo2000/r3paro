@@ -13,6 +13,15 @@ use std::thread::JoinHandle;
 /// Off-screen images in flight: one being shown, one being drawn.
 const RING: usize = 2;
 
+/// Fit a rendered frame inside the actual window without changing its aspect ratio.
+pub(crate) fn fit_rect(source: (u32, u32), target: (u32, u32)) -> [f32; 4] {
+    let (sw, sh) = (source.0.max(1) as f32, source.1.max(1) as f32);
+    let (tw, th) = (target.0.max(1) as f32, target.1.max(1) as f32);
+    let scale = (tw / sw).min(th / sh);
+    let (w, h) = (sw * scale, sh * scale);
+    [(tw - w) * 0.5, (th - h) * 0.5, w, h]
+}
+
 /// The shot clock: world ticks since the scripted cast began when there is one (`HP3_CAST`), else since the start.
 fn elapsed() -> u64 {
     let now = TICKS.load(Ordering::Relaxed);
@@ -88,6 +97,7 @@ impl Presenter {
         surface_format: wgpu::TextureFormat,
         width: u32,
         height: u32,
+        surface_size: (u32, u32),
     ) -> Option<Presenter> {
         // A surface that cannot be copied into (OpenGL's) gets frames drawn into it instead, as does one whose format is not the frames'.
         let can_copy = caps.usages.contains(wgpu::TextureUsages::COPY_DST) && format == surface_format;
@@ -121,7 +131,7 @@ impl Presenter {
         let presenter = Presenter { device, format, images, views, size: (width, height), free, free_tx, tx, broken, thread: Some(thread) };
         #[cfg(target_os = "emscripten")]
         let presenter = Presenter { device, format, images, views, size: (width, height), free, free_tx, broken, inline: std::cell::RefCell::new(state) };
-        presenter.reconfigure(width, height);
+        presenter.reconfigure(surface_size.0, surface_size.1);
         Some(presenter)
     }
 
@@ -153,12 +163,12 @@ impl Presenter {
     }
 
     /// New off-screen images for a new window size.
-    pub fn resize(&mut self, width: u32, height: u32) {
+    pub fn resize(&mut self, width: u32, height: u32, surface_size: (u32, u32)) {
         let (width, height) = (width.max(1), height.max(1));
         self.images = make_images(&self.device, self.format, width, height);
         self.views = self.images.iter().map(|t| t.create_view(&Default::default())).collect();
         self.size = (width, height);
-        self.reconfigure(width, height);
+        self.reconfigure(surface_size.0, surface_size.1);
     }
 
     /// Waits for an off-screen image that is not on its way to the screen any more.
@@ -210,6 +220,8 @@ struct Presenting {
     free: Sender<usize>,
     broken: Arc<AtomicBool>,
     configured: (u32, u32),
+    /// Physical surface size, independent of the selected render resolution.
+    surface_size: (u32, u32),
     look: [f32; 3],
     // Debug: `HP3_SHOT=file.png[@frame]` saves that frame (default the 300th) and quits, to look at what the game draws.
     #[cfg(not(target_os = "android"))]
@@ -242,6 +254,7 @@ impl Presenting {
             free,
             broken,
             configured: (0, 0),
+            surface_size: (1, 1),
             look: NEUTRAL,
             #[cfg(not(target_os = "android"))]
             shot: std::env::var("HP3_SHOT").ok().map(|s| match s.rsplit_once('@') {
@@ -289,6 +302,7 @@ impl Presenting {
                 self.configured = (0, 0);
             }
             Msg::Reconfigure { width, height } => {
+                self.surface_size = (width, height);
                 self.configured = if self.configure(width, height) { (width, height) } else { (0, 0) };
             }
             Msg::Frame { slot, image, width, height } => {
@@ -311,8 +325,9 @@ impl Presenting {
                         std::process::exit(0);
                     }
                 }
-                if self.configured != (width, height) {
-                    self.configured = if self.configure(width, height) { (width, height) } else { (0, 0) };
+                if self.configured == (0, 0) {
+                    let (w, h) = self.surface_size;
+                    self.configured = if self.configure(w, h) { (w, h) } else { (0, 0) };
                 }
                 let frame = match if self.configured == (0, 0) { Err(wgpu::SurfaceError::Lost) } else { self.surface.get_current_texture() } {
                     // Configuring a surface whose window is gone is an error: the frame is dropped and the surface is set
@@ -330,11 +345,12 @@ impl Presenting {
                 if let Some(frame) = frame {
                     let mut encoder = self.device.create_command_encoder(&Default::default());
                     let fxaa = hp3_render::quality::fxaa_now();
-                    if self.can_copy && self.look == NEUTRAL && !fxaa {
+                    if self.can_copy && self.look == NEUTRAL && !fxaa && (width, height) == (frame.texture.width(), frame.texture.height()) {
                         encoder.copy_texture_to_texture(image.as_image_copy(), frame.texture.as_image_copy(), wgpu::Extent3d { width: width.min(frame.texture.width()), height: height.min(frame.texture.height()), depth_or_array_layers: 1 });
                     } else {
                         let a = self.adjust.get_or_insert_with(|| Adjust::new(&self.device, self.surface_format));
-                        a.draw(&self.device, &self.queue, &mut encoder, &image, &frame.texture, self.look, fxaa, !self.surface_format.is_srgb());
+                        let view = frame.texture.create_view(&Default::default());
+                        a.draw(&self.device, &self.queue, &mut encoder, &image, (&view, (frame.texture.width(), frame.texture.height())), self.look, fxaa, !self.surface_format.is_srgb());
                     }
                     self.queue.submit([encoder.finish()]);
                     frame.present();
@@ -448,7 +464,7 @@ impl Adjust {
         Adjust { pipeline, layout, params, sampler }
     }
 
-    fn draw(&self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, image: &wgpu::Texture, target: &wgpu::Texture, look: [f32; 3], fxaa: bool, encode: bool) {
+    fn draw(&self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, image: &wgpu::Texture, target: (&wgpu::TextureView, (u32, u32)), look: [f32; 3], fxaa: bool, encode: bool) {
         let bytes: Vec<u8> = [look[0], look[1], look[2], if fxaa { 1.0f32 } else { 0.0 }, if encode { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
         queue.write_buffer(&self.params, 0, &bytes);
         let view = image.create_view(&Default::default());
@@ -457,17 +473,57 @@ impl Adjust {
             layout: &self.layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }, wgpu::BindGroupEntry { binding: 1, resource: self.params.as_entire_binding() }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) }],
         });
-        let target_view = target.create_view(&Default::default());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("adjust"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &target_view, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: target.0, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &bind, &[]);
+        let [x, y, w, h] = fit_rect((image.width(), image.height()), target.1);
+        pass.set_viewport(x, y, w, h, 0.0, 1.0);
         pass.draw(0..3, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn low_resolution_fits_without_stretching() {
+        assert_eq!(fit_rect((640,480), (2560,1440)), [320.0, 0.0, 1920.0, 1440.0]);
+        assert_eq!(fit_rect((1280,720), (2560,1440)), [0.0, 0.0, 2560.0, 1440.0]);
+        assert_eq!(fit_rect((1280,720), (640,480)), [0.0, 60.0, 640.0, 360.0]);
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter; run explicitly to check the actual presentation shader"]
+    fn gpu_presentation_preserves_4_by_3_with_black_side_bars() {
+        use wgpu::util::DeviceExt;
+        let renderer = hp3_render::gpu::Renderer::new_headless().unwrap();
+        let source = renderer.device.create_texture_with_data(&renderer.queue, &wgpu::TextureDescriptor {
+            label: Some("aspect-test"), size: wgpu::Extent3d { width: 640, height: 480, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }, wgpu::util::TextureDataOrder::LayerMajor, &[255,0,0,255].repeat(640 * 480));
+        let adjust = Adjust::new(&renderer.device, renderer.color_format);
+        let rgba = renderer.render_frames_to_rgba(2560, 1440, |target, _| {
+            let mut encoder = renderer.device.create_command_encoder(&Default::default());
+            adjust.draw(&renderer.device, &renderer.queue, &mut encoder, &source, (target, (2560,1440)), NEUTRAL, false, false);
+            vec![encoder.finish()]
+        });
+        for y in [0, 720, 1439] {
+            for x in [0, 319, 2240, 2559] {
+                assert_eq!(&rgba[(y * 2560 + x) * 4..][..3], &[0,0,0], "bar at {x},{y}");
+            }
+            for x in [320, 1280, 2239] {
+                assert_eq!(&rgba[(y * 2560 + x) * 4..][..3], &[255,0,0], "picture at {x},{y}");
+            }
+        }
     }
 }
 

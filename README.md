@@ -166,6 +166,10 @@ looks and the **left button** casts, the **right button** jumps too, **Enter** u
 
 ## Options
 
+On desktop, **Sound & Video → Display Mode** selects **Windowed** or **Fullscreen**; **Alt+Enter** also toggles between them.
+Fullscreen keeps the monitor at its desktop resolution and scales the chosen game resolution with its aspect ratio preserved
+(for example, 640×480 has side bars on a widescreen display). Apply uses the game's timed confirmation, and accepted choices are remembered.
+
 Environment variables (set them before starting, e.g. `$env:HP3_FPS = 0` in PowerShell):
 
 | Variable | |

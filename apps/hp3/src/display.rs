@@ -4,6 +4,32 @@ use hp3_script::Vm;
 use hp3_world::{display::{self, Mode}, settings, world};
 use sdl3::video::{Window, WindowFlags};
 
+/// Input uses the same fitted rectangle as presentation, including any black bars.
+#[derive(Clone, Copy)]
+pub struct Coordinates {
+    logical: (u32, u32),
+    physical: (u32, u32),
+    render: (u32, u32),
+}
+
+impl Coordinates {
+    pub fn new(logical: (u32, u32), physical: (u32, u32), render: (u32, u32)) -> Self { Self { logical, physical, render } }
+    pub fn point(self, x: f32, y: f32) -> (f32, f32) {
+        let [left, top, width, height] = crate::present::fit_rect(self.render, self.physical);
+        ((x * self.physical.0 as f32 / self.logical.0.max(1) as f32 - left) * self.render.0 as f32 / width,
+         (y * self.physical.1 as f32 / self.logical.1.max(1) as f32 - top) * self.render.1 as f32 / height)
+    }
+}
+
+pub fn render_size(vm: &mut Vm<'_>, window: &Window) -> (u32, u32) {
+    let mode = world(vm).display.current;
+    if current(window).fullscreen { (mode.width, mode.height) } else { window.size_in_pixels() }
+}
+
+pub fn resized(vm: &mut Vm<'_>, window: &Window) {
+    if !current(window).fullscreen { display::resized(vm, current(window)); }
+}
+
 pub fn current(window: &Window) -> Mode {
     let (width, height) = window.size_in_pixels();
     Mode { width, height, fullscreen: WindowFlags::from(window.window_flags()).contains(WindowFlags::FULLSCREEN) }
@@ -21,23 +47,25 @@ pub fn configure(vm: &mut Vm<'_>, window: &Window) {
         let m = current(window);
         modes.push((m.width, m.height));
     }
-    display::configure(vm, current(window), modes);
+    let desktop = window.get_display().and_then(|d| d.get_mode()).ok();
+    if let Some(desktop) = desktop {
+        // Borderless fullscreen can render these sizes even if the display cannot
+        // switch to them as exclusive modes. Include useful window sizes too.
+        modes.extend([(512,384), (640,480), (800,600), (1024,768), (1280,720), (1280,800), (1280,1024),
+            (1366,768), (1600,900), (1920,1080), (2560,1440), (3840,2160)].into_iter()
+            .filter(|&(w,h)| w <= desktop.w as u32 && h <= desktop.h as u32));
+    }
+    let mode = if current(window).fullscreen && world(vm).display.current.fullscreen { world(vm).display.current } else { current(window) };
+    display::configure(vm, mode, modes);
 }
 
 fn apply(window: &mut Window, mode: Mode) -> Result<(), String> {
-    // Choose an exact SDL mode; a different refresh rate is fine, a different size isn't.
-    let fullscreen = if mode.fullscreen {
-        let display = window.get_display().map_err(|e| e.to_string())?;
-        let modes = display.get_fullscreen_modes().unwrap_or_default();
-        let exact = modes.into_iter().find(|m| m.w == mode.width as i32 && m.h == mode.height as i32);
-        if exact.is_none() && !display.get_mode().is_ok_and(|m| m.w == mode.width as i32 && m.h == mode.height as i32) {
-            return Err(format!("unsupported fullscreen resolution {}", mode.resolution()));
-        }
-        exact
-    } else { None };
+    if Mode::parse(&mode.command(), mode.fullscreen).is_none() { return Err("invalid render resolution".into()); }
+    // Keep the display at its desktop resolution. The presenter scales the chosen
+    // render size with bars, avoiding the monitor/GPU stretching a 4:3 mode to 16:9.
     window.set_fullscreen(false).map_err(|e| e.to_string())?;
     window.set_size(mode.width, mode.height).map_err(|e| e.to_string())?;
-    window.set_display_mode(fullscreen).map_err(|e| e.to_string())?;
+    window.set_display_mode(None).map_err(|e| e.to_string())?;
     if mode.fullscreen { window.set_fullscreen(true).map_err(|e| e.to_string())?; }
     if !window.sync() { return Err("the window manager did not complete the display change".into()); }
     Ok(())
@@ -50,6 +78,8 @@ pub fn restore(vm: &mut Vm<'_>, window: &mut Window) {
         if let Err(e) = apply(window, mode) {
             eprintln!("display: could not restore {}: {e}", mode.command());
             let _ = apply(window, old);
+        } else {
+            display::resized(vm, if mode.fullscreen { mode } else { current(window) });
         }
     }
     configure(vm, window);
@@ -59,17 +89,18 @@ pub fn restore(vm: &mut Vm<'_>, window: &mut Window) {
 pub fn update(vm: &mut Vm<'_>, window: &mut Window) -> bool {
     let mut changed = false;
     if let Some(mode) = world(vm).display.pending.take() {
-        let old = current(window);
+        let old = world(vm).display.current;
         match apply(window, mode) {
             Ok(()) => {
-                display::applied(vm, current(window));
-                eprintln!("display: {}", current(window).command());
+                let applied = if mode.fullscreen { mode } else { current(window) };
+                display::applied(vm, applied);
+                eprintln!("display: {}, window {:?}", applied.command(), window.size_in_pixels());
                 changed = true;
             }
             Err(e) => {
                 eprintln!("display: could not apply {}: {e}", mode.command());
                 let _ = apply(window, old);
-                display::resized(vm, current(window));
+                display::resized(vm, old);
                 if hp3_world::gui::top_menu_class(vm).is_some_and(|c| c == "VideoChangeOK")
                     && let Some(gui) = world(vm).viewport.gui
                 {
@@ -89,11 +120,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mouse_coordinates_follow_letterboxing_and_display_scaling() {
+        let c = Coordinates::new((2560,1440), (2560,1440), (640,480));
+        assert_eq!(c.point(320.0, 0.0), (0.0, 0.0));
+        assert_eq!(c.point(1280.0, 720.0), (320.0, 240.0));
+        assert_eq!(c.point(2240.0, 1440.0), (640.0, 480.0));
+        assert!(c.point(100.0, 720.0).0 < 0.0, "bars must not hit menu controls");
+        let hidpi = Coordinates::new((1280,720), (2560,1440), (640,480));
+        assert_eq!(hidpi.point(640.0, 360.0), (320.0, 240.0));
+    }
+
+    #[test]
     #[ignore = "run separately with SDL_VIDEODRIVER=dummy"]
     fn sdl_window_resolution_changes_and_restores() {
         let sdl = sdl3::init().unwrap();
         let video = sdl.video().unwrap();
-        let mut window = video.window("hp3-display-test", 1280, 720).hidden().build().unwrap();
+        let mut window = video.window("hp3-display-test", 1280, 720).build().unwrap();
         let original = current(&window);
         let mode = Mode { width: 800, height: 600, fullscreen: false };
         apply(&mut window, mode).unwrap();
@@ -106,6 +148,9 @@ mod tests {
         let fullscreen = Mode { width: desktop.w as u32, height: desktop.h as u32, fullscreen: true };
         apply(&mut window, fullscreen).unwrap();
         assert_eq!(current(&window), fullscreen);
+        let low_fullscreen = Mode { width: 640, height: 480, fullscreen: true };
+        apply(&mut window, low_fullscreen).unwrap();
+        assert_eq!(current(&window), fullscreen, "low render resolution keeps the physical desktop mode");
         apply(&mut window, original).unwrap();
         assert_eq!(current(&window), original);
     }

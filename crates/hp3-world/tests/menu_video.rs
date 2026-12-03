@@ -55,6 +55,16 @@ fn select(vm: &mut Vm<'_>, combo: ObjId, text: &str) {
     assert!(!get(vm, popup, "bVisible").as_bool());
 }
 
+fn assert_centered(vm: &mut Vm<'_>, edit: ObjId) {
+    let tiles = canvas::render(vm, 1280, 720);
+    let [l,t,r,b] = bounds(vm, edit);
+    let glyphs: Vec<_> = tiles.iter().filter(|q| q.x >= l && q.x < r && q.y >= t && q.y < b && q.w < 40.0 && q.h < b-t).collect();
+    assert!(!glyphs.is_empty());
+    let left = glyphs.iter().map(|q| q.x).fold(f32::INFINITY, f32::min);
+    let right = glyphs.iter().map(|q| q.x+q.w).fold(f32::NEG_INFINITY, f32::max);
+    assert!(((left+right)-(l+r)).abs() < 4.0, "text centre {} versus box centre {}", (left+right)/2.0, (l+r)/2.0);
+}
+
 #[test]
 #[ignore = "requires HP3_TEST_ROOT pointing to retail data"]
 fn resolution_choices_render_apply_revert_and_persist() {
@@ -84,10 +94,14 @@ fn resolution_choices_render_apply_revert_and_persist() {
     assert_eq!(get(&mut vm, edit, "TextStr").as_str(), "1280x720");
     let [l,t,r,b] = bounds(&mut vm, edit);
     assert!(tiles.iter().filter(|q| q.x >= l && q.x < r && q.y >= t && q.y < b && q.w < 40.0).count() >= 8, "the current resolution must draw as text");
+    assert_centered(&mut vm, edit);
     let colours = object(&mut vm, page, "cbColorDepth");
     let colour_list = object(&mut vm, colours, "List");
-    assert_eq!(items(&mut vm, colour_list).len(), 1);
+    assert_eq!(items(&mut vm, colour_list), ["Windowed", "Fullscreen"]);
+    let mode_edit = object(&mut vm, colours, "Edit");
+    assert_eq!(get(&mut vm, mode_edit, "TextStr").as_str(), "Windowed");
     select(&mut vm, combo, "3840x2160");
+    select(&mut vm, colours, "Fullscreen");
     let apply = object(&mut vm, page, "btnApplyVideoChanges");
     assert!(get(&mut vm, apply, "bVisible").as_bool());
     click(&mut vm, apply);
@@ -100,16 +114,51 @@ fn resolution_choices_render_apply_revert_and_persist() {
     assert_eq!(reverted, original_mode);
     display::applied(&mut vm, reverted);
     assert_eq!(get(&mut vm, edit, "TextStr").as_str(), "1280x720");
+    assert_eq!(get(&mut vm, mode_edit, "TextStr").as_str(), "Windowed");
 
-    select(&mut vm, combo, "800x600");
+    select(&mut vm, combo, "640x480");
     click(&mut vm, apply);
     let requested = world(&mut vm).display.pending.take().unwrap();
+    assert_eq!(requested, Mode { width: 640, height: 480, fullscreen: false }, "Apply respects Windowed despite the original script's 'f' suffix");
     display::applied(&mut vm, requested);
     let confirm = gui::top_menu(&mut vm).unwrap();
     let accept = object(&mut vm, confirm, "btnAccept");
     click(&mut vm, accept);
     display::save_confirmed(&mut vm);
     let saved = hp3_core::Config::load(&scratch.0);
-    assert_eq!(saved.get(hp3_world::settings::DISPLAY, "NativeVideoMode"), Some("800x600x32f"));
+    assert_eq!(saved.get(hp3_world::settings::DISPLAY, "NativeVideoMode"), Some("640x480x32w"));
+
+    // Changing only window mode must enable Apply and retain the same resolution.
+    select(&mut vm, colours, "Fullscreen");
+    assert!(get(&mut vm, apply, "bVisible").as_bool());
+    click(&mut vm, apply);
+    let full = world(&mut vm).display.pending.take().unwrap();
+    assert_eq!(full, Mode { width: 640, height: 480, fullscreen: true });
+    display::applied(&mut vm, full);
+    let confirm = gui::top_menu(&mut vm).unwrap();
+    let accept = object(&mut vm, confirm, "btnAccept");
+    click(&mut vm, accept);
+    display::save_confirmed(&mut vm);
+    assert_eq!(hp3_core::Config::load(&scratch.0).get(hp3_world::settings::DISPLAY, "NativeVideoMode"), Some("640x480x32f"));
+
+    select(&mut vm, colours, "Windowed");
+    click(&mut vm, apply);
+    let windowed = world(&mut vm).display.pending.take().unwrap();
+    assert!(!windowed.fullscreen);
+    display::applied(&mut vm, windowed);
+    let confirm = gui::top_menu(&mut vm).unwrap();
+    let cancel = object(&mut vm, confirm, "btnBack");
+    click(&mut vm, cancel);
+    assert_eq!(world(&mut vm).display.pending.take(), Some(full), "Cancel restores fullscreen, rather than reapplying the new selector");
+    display::applied(&mut vm, full);
+    assert_eq!(get(&mut vm, mode_edit, "TextStr").as_str(), "Fullscreen");
+
+    assert!(interactions::open_menu(&mut vm, "HGame.Tab_OptionsAdvanced"));
+    let advanced = gui::top_menu(&mut vm).unwrap();
+    for name in ["cbWorldDetail", "cbActorDetail", "cbCharacterDetail", "cbShadows"] {
+        let combo = object(&mut vm, advanced, name);
+        let edit = object(&mut vm, combo, "Edit");
+        assert_centered(&mut vm, edit);
+    }
     assert!(world(&mut vm).errors.is_empty(), "{:?}", world(&mut vm).errors);
 }

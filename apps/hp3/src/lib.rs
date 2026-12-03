@@ -623,10 +623,10 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
     let overlay = hp3_render::overlay::Overlay::new(&renderer);
     let mut hud_cache = hp3_engine::HudCache::default();
 
-    let (mut width, mut height) = window.size_in_pixels();
+    let (mut width, mut height) = display::render_size(&mut vm, &window);
     eprintln!("window: {width}x{height} pixels, {:?} points", window.size());
     // Frames are drawn off-screen and shown by a thread of their own, so waiting for the display does not hold up the game.
-    let mut presenter = present::Presenter::new(surface, &caps, renderer.device.clone(), renderer.queue.clone(), format, surface_format, width, height)
+    let mut presenter = present::Presenter::new(surface, &caps, renderer.device.clone(), renderer.queue.clone(), format, surface_format, width, height, window.size_in_pixels())
         .ok_or("the presenting thread could not be started")?;
     let mut targets = hp3_render::gpu::FrameTargets::new(&renderer, width.max(1), height.max(1));
 
@@ -666,6 +666,7 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
     let mut ticks_seen = present::TICKS.load(std::sync::atomic::Ordering::Relaxed);
     let mut free_camera = false;
     let mut in_menu = false;
+    let mut fullscreen_key_held = false;
     // The Settings view (F12; F11 opens it on the level list; the phone's touch panel opens it with `menu <tab>`).
     // G ghost, F fly, H walk (debug movement).
     let mut settings_view = settingsmenu::Settings::new(root);
@@ -729,8 +730,8 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
             && quidbutton::visible(hp3_world::gui::top_menu_class(&mut vm).as_deref());
         let status = settings_status(&mut vm, &current_map);
         // Window coordinates to the render target's pixels (the mouse and a finger).
-        let pixel_scale = width as f32 / window.size().0.max(1) as f32;
-        let to_pixels = move |x: f32, y: f32| (x * pixel_scale, y * pixel_scale);
+        let coordinates = display::Coordinates::new(window.size(), window.size_in_pixels(), (width, height));
+        let to_pixels = move |x: f32, y: f32| coordinates.point(x, y);
         for event in events.poll_iter() {
             if let Some(p) = &mut pad
                 && matches!(
@@ -754,6 +755,19 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
                 Event::AudioDeviceAdded { iscapture: false, .. } | Event::AudioDeviceRemoved { iscapture: false, .. } => {
                     audio_reopen_at = Some(Instant::now() + std::time::Duration::from_millis(700));
                 }
+                Event::KeyDown { scancode: Some(Scancode::Return), keymod, repeat: false, .. }
+                    if keymod.intersects(sdl3::keyboard::Mod::LALTMOD | sdl3::keyboard::Mod::RALTMOD)
+                        && !cfg!(any(target_os = "android", target_os = "emscripten")) =>
+                {
+                    fullscreen_key_held = true;
+                    if hp3_world::gui::top_menu_class(&mut vm).as_deref() != Some("VideoChangeOK") {
+                        let mut mode = hp3_world::world(&mut vm).display.current;
+                        mode.fullscreen = !mode.fullscreen;
+                        hp3_world::world(&mut vm).display.pending = Some(mode);
+                    }
+                }
+                Event::KeyUp { scancode: Some(Scancode::Return), .. } if fullscreen_key_held => { fullscreen_key_held = false; }
+                Event::KeyDown { scancode: Some(Scancode::Return), .. } if fullscreen_key_held => {}
                 // The Settings view: F12 opens or shuts it, F11 opens it on the level list; while open it takes the keyboard, the
                 // mouse and the fingers.
                 Event::KeyDown { scancode: Some(Scancode::F12), repeat: false, .. } => settings_view.toggle(),
@@ -787,14 +801,12 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
                 Event::MouseWheel { y, .. } if settings_view.open => settings_view.wheel(y, &status, width, height),
                 Event::MouseButtonDown { .. } | Event::MouseButtonUp { .. } if settings_view.open => {}
                 Event::MouseButtonDown { mouse_btn: MouseButton::Left, x, y, .. } if quid_button && {
-                    let (ww, _) = window.size();
-                    let scale = width as f32 / ww.max(1) as f32;
-                    quidbutton::hit(x * scale, y * scale, width, height)
+                    let (x, y) = to_pixels(x, y);
+                    quidbutton::hit(x, y, width, height)
                 } => commands::push("quidditch"),
                 Event::MouseButtonUp { mouse_btn: MouseButton::Left, x, y, .. } if quid_button && {
-                    let (ww, _) = window.size();
-                    let scale = width as f32 / ww.max(1) as f32;
-                    quidbutton::hit(x * scale, y * scale, width, height)
+                    let (x, y) = to_pixels(x, y);
+                    quidbutton::hit(x, y, width, height)
                 } => {}
                 // F7: gamma, brightness and contrast back to the defaults (also while a menu is open).
                 Event::KeyDown { scancode: Some(Scancode::F7), repeat: false, .. } => commands::push("resetpicture"),
@@ -853,9 +865,8 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
                 },
                 // A click (on the phone a tap) on one of the answers' buttons answers as its key does.
                 Event::MouseButtonDown { mouse_btn: MouseButton::Left, x, y, .. } if captain_talk.open => {
-                    let (ww, _) = window.size();
-                    let scale = width as f32 / ww.max(1) as f32;
-                    match captain_talk.hit(x * scale, y * scale, width, height, &captain_offer) {
+                    let (x, y) = to_pixels(x, y);
+                    match captain_talk.hit(x, y, width, height, &captain_offer) {
                         Some(captaintalk::Answer::Yes) => {
                             captain_talk.open = false;
                             if matches!(captain_offer, captaintalk::Offer::Match(_)) {
@@ -907,13 +918,19 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
                     }
                 }
                 Event::MouseMotion { x, y, .. } if in_menu => {
-                    // Window coordinates to the render target's pixels.
-                    let (ww, _) = window.size();
-                    let scale = width as f32 / ww.max(1) as f32;
-                    hp3_world::gui::mouse_move(&mut vm, x * scale, y * scale);
+                    let (x, y) = to_pixels(x, y);
+                    hp3_world::gui::mouse_move(&mut vm, x, y);
                 }
-                Event::MouseButtonDown { mouse_btn: MouseButton::Left, .. } if in_menu => hp3_world::gui::mouse_button(&mut vm, true),
-                Event::MouseButtonUp { mouse_btn: MouseButton::Left, .. } if in_menu => hp3_world::gui::mouse_button(&mut vm, false),
+                Event::MouseButtonDown { mouse_btn: MouseButton::Left, x, y, .. } if in_menu => {
+                    let (x, y) = to_pixels(x, y);
+                    hp3_world::gui::mouse_move(&mut vm, x, y);
+                    hp3_world::gui::mouse_button(&mut vm, true);
+                }
+                Event::MouseButtonUp { mouse_btn: MouseButton::Left, x, y, .. } if in_menu => {
+                    let (x, y) = to_pixels(x, y);
+                    hp3_world::gui::mouse_move(&mut vm, x, y);
+                    hp3_world::gui::mouse_button(&mut vm, false);
+                }
                 Event::MouseButtonDown { mouse_btn, .. } if in_menu => {
                     let code = match mouse_btn { MouseButton::Right => Some(2), MouseButton::Middle => Some(4), _ => None };
                     if let Some(code) = code { hp3_world::gui::key(&mut vm, code, 1, 0.0); }
@@ -993,11 +1010,11 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
                         }
                     }
                 }
-                Event::Window { win_event: WindowEvent::PixelSizeChanged(w, h), .. } => {
-                    (width, height) = (w.max(1) as u32, h.max(1) as u32);
-                    presenter.resize(width, height);
+                Event::Window { win_event: WindowEvent::PixelSizeChanged(_, _), .. } => {
+                    display::resized(&mut vm, &window);
+                    (width, height) = display::render_size(&mut vm, &window);
+                    presenter.resize(width, height, window.size_in_pixels());
                     targets.update(&renderer, width, height);
-                    hp3_world::display::resized(&mut vm, display::current(&window));
                 }
                 Event::MouseMotion { xrel, yrel, .. } => {
                     if free_camera {
@@ -1081,7 +1098,8 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
         }
         if surface_was_gone {
             surface_was_gone = false;
-            (width, height) = window.size_in_pixels();
+            display::resized(&mut vm, &window);
+            (width, height) = display::render_size(&mut vm, &window);
             // The native window is a new one: the old surface is dead, so the presenter gets a surface made from it.
             // SAFETY: the window outlives the presenter, which is declared after it and dropped first.
             match unsafe { surface_target(&window).and_then(|t| instance.create_surface_unsafe(t).map_err(|e| e.to_string())) } {
@@ -1091,7 +1109,7 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
                 }
                 Err(e) => eprintln!("surface: {e}"),
             }
-            presenter.resize(width, height);
+            presenter.resize(width, height, window.size_in_pixels());
             targets.update(&renderer, width.max(1), height.max(1));
         }
         // The browser draws and handles input only between our turns: the loop hands it the thread once per frame (waiting for the limit does).
@@ -1218,8 +1236,8 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
         }
         // The option menus changed something (or a level just made a new world): the picture and the sound follow.
         if display::update(&mut vm, &mut window) {
-            (width, height) = window.size_in_pixels();
-            presenter.resize(width.max(1), height.max(1));
+            (width, height) = display::render_size(&mut vm, &window);
+            presenter.resize(width.max(1), height.max(1), window.size_in_pixels());
             targets.update(&renderer, width.max(1), height.max(1));
         }
         let settings = hp3_world::world(&mut vm).settings_version;
@@ -1241,6 +1259,7 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
         }
         if let Some(url) = hp3_world::take_travel(&mut vm).or_else(|| pending_level.take()) {
             let t = Instant::now();
+            let display_mode = hp3_world::world(&mut vm).display.current;
             let pkg = hp3_world::travel(&mut vm, &url)?;
             let statics = hp3_engine::static_exports(&mut vm, &pkg);
             loader.clear_switch_current();
@@ -1256,6 +1275,7 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
             fog_state = hp3_engine::FogState::default();
             particle_cache = hp3_engine::ParticleCache::default();
             current_map = pkg.name.to_string();
+            hp3_world::display::resized(&mut vm, display_mode);
             display::configure(&mut vm, &window);
             platform::set_level(&current_map);
             let _ = window.set_title(&format!("hp3 - {}", pkg.name));
