@@ -6,6 +6,7 @@
 pub mod anim;
 pub mod audio;
 pub mod debug_move;
+pub mod display;
 pub mod character_switch;
 pub mod canvas;
 pub mod casttest;
@@ -104,6 +105,8 @@ pub struct World {
     pub quit_requested: bool,
     /// Counts changes made in the option menus (`settings`); the app reads the values it needs again when it moves.
     pub settings_version: u32,
+    /// Actual display state and a mode change requested by the retail options scripts.
+    pub display: display::Display,
     /// Walking pawns' view offsets while they ease onto a step (drawing only).
     pub step_smooth: std::collections::HashMap<ObjId, f32>,
     /// Where each hero's floor was last drawn while it went over stairs (see `hero_stair_offset`).
@@ -680,6 +683,7 @@ pub fn load_with(vm: &mut Vm<'_>, map: &Rc<Package>, config: hp3_core::Config, t
         pending_travel: None,
         quit_requested: false,
         settings_version: 0,
+        display: Default::default(),
         step_smooth: Default::default(),
         stair_floor: Default::default(),
         toggled: Default::default(),

@@ -36,6 +36,7 @@ mod levelmenu;
 mod settingsmenu;
 mod present;
 mod quidbutton;
+mod display;
 use hp3_script::Value;
 
 /// What the platform layer needs to know about the game and tells it: on Android Flipendo's touch controls ask through JNI
@@ -611,6 +612,7 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
         builder.fullscreen().high_pixel_density();
     }
     let mut window = builder.build()?;
+    display::restore(&mut vm, &mut window);
 
     let (instance, surface, caps, surface_format, format, renderer) = open_gpu(&window)?;
     eprintln!("GPU: {}", renderer.adapter_info);
@@ -923,6 +925,7 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
                 {
                     break 'main
                 }
+                Event::MouseWheel { y, .. } if in_menu => { hp3_world::gui::mouse_wheel(&mut vm, y); }
                 Event::MouseWheel { y, .. } if !free_camera && y != 0.0 => {
                     // A wheel notch is a key pressed and let go at once (it cycles the spells).
                     let key = if y > 0.0 { "MouseWheelUp" } else { "MouseWheelDown" };
@@ -994,6 +997,7 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
                     (width, height) = (w.max(1) as u32, h.max(1) as u32);
                     presenter.resize(width, height);
                     targets.update(&renderer, width, height);
+                    hp3_world::display::resized(&mut vm, display::current(&window));
                 }
                 Event::MouseMotion { xrel, yrel, .. } => {
                     if free_camera {
@@ -1213,6 +1217,11 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
             break 'main;
         }
         // The option menus changed something (or a level just made a new world): the picture and the sound follow.
+        if display::update(&mut vm, &mut window) {
+            (width, height) = window.size_in_pixels();
+            presenter.resize(width.max(1), height.max(1));
+            targets.update(&renderer, width.max(1), height.max(1));
+        }
         let settings = hp3_world::world(&mut vm).settings_version;
         if settings != settings_seen {
             settings_seen = settings;
@@ -1247,6 +1256,7 @@ pub fn run(root: &Path, map: Option<&str>) -> Result<(), Box<dyn std::error::Err
             fog_state = hp3_engine::FogState::default();
             particle_cache = hp3_engine::ParticleCache::default();
             current_map = pkg.name.to_string();
+            display::configure(&mut vm, &window);
             platform::set_level(&current_map);
             let _ = window.set_title(&format!("hp3 - {}", pkg.name));
             eprintln!("travelled to {} in {:?}", pkg.name, t.elapsed());

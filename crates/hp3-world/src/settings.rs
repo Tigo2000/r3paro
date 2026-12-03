@@ -125,6 +125,7 @@ pub fn apply_saved(vm: &mut Vm<'_>) {
 
 /// The console commands of the option menus. `None` when the command is not one of theirs.
 pub fn console(vm: &mut Vm<'_>, verb: &str, rest: &[&str]) -> Option<String> {
+    if let Some(answer) = crate::display::console(vm, verb, rest) { return Some(answer); }
     let verb = verb.to_ascii_lowercase();
     match verb.as_str() {
         "gamma" | "brightness" | "contrast" => {
@@ -158,6 +159,10 @@ pub fn console(vm: &mut Vm<'_>, verb: &str, rest: &[&str]) -> Option<String> {
             let target = *rest.first()?;
             if let Some(object) = strip_ini(target) {
                 let section = section_of(object);
+                // The native renderer always uses 32-bit colour targets.
+                if section == RENDER && rest.get(1).is_some_and(|k| k.eq_ignore_ascii_case("Use16bit")) {
+                    return Some("False".into());
+                }
                 Some(text(vm, &section, rest.get(1)?).unwrap_or_default())
             } else {
                 Some(class_default(vm, target, rest.get(1)?).unwrap_or_default())

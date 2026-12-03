@@ -104,12 +104,41 @@ fn part_layout(vm: &mut Vm<'_>, o: ObjId, owner: ObjId) -> Option<[f32; 4]> {
             let list = get(vm, owner, "MyListBox").as_obj().and_then(|l| get(vm, l, "List").as_obj());
             let count = list.map(|l| list_items(vm, l).len()).unwrap_or(0);
             let rows = count.min(get(vm, owner, "MaxVisibleItems").as_int().max(1) as usize).max(1);
-            return Some([x, y + h, w, h * rows as f32]);
+            // GUIVertList's click script divides an integer Row by integer ItemHeight.
+            return Some([x, y + h, w, h.floor().max(1.0) * rows as f32]);
         }
     } else if is_a(vm, owner, "GUIListBox") {
+        let list = get(vm, owner, "List").as_obj();
+        let scrolling = list.is_some_and(|l| {
+            let count = list_items(vm, l).len();
+            let rows = list_rows(vm, l, count);
+            set(vm, l, "ItemsPerPage", Value::Int(rows as i32));
+            count > rows
+        });
+        let sw = if scrolling { (h / 8.0).min(w * 0.1) } else { 0.0 };
         if get(vm, owner, "List").as_obj() == Some(o) {
-            return Some([x, y, w, h]);
+            return Some([x, y, w - sw, h]);
         }
+        if get(vm, owner, "MyScrollBar").as_obj() == Some(o) {
+            return Some([x + w - sw, y, sw, h]);
+        }
+    } else if is_a(vm, owner, "GUIVertScrollBar") {
+        let button = w.min(h / 2.0);
+        if get(vm, owner, "MyUpButton").as_obj() == Some(o) { return Some([x, y, w, button]); }
+        if get(vm, owner, "MyDownButton").as_obj() == Some(o) { return Some([x, y + h - button, w, button]); }
+        if get(vm, owner, "MyGripButton").as_obj() == Some(o)
+            && let Some(list) = get(vm, owner, "MyList").as_obj()
+        {
+            let count = list_items(vm, list).len().max(1);
+            let rows = list_rows(vm, list, count);
+            let track = (h - button * 2.0).max(0.0);
+            let thumb = (track * rows as f32 / count as f32).max(w).min(track);
+            let top = get(vm, list, "Top").as_int().max(0) as usize;
+            let fraction = (top as f32 / count.saturating_sub(rows).max(1) as f32).clamp(0.0, 1.0);
+            set(vm, owner, "GripHeight", Value::Float(thumb));
+            return Some([x, y + button + (track - thumb) * fraction, w, thumb]);
+        }
+        return Some([x, y + button, w, (h - button * 2.0).max(0.0)]);
     } else if is_a(vm, owner, "GUIMenuOption") {
         let label = get(vm, owner, "MyLabel").as_obj() == Some(o);
         if label || get(vm, owner, "MyComponent").as_obj() == Some(o) {
@@ -335,6 +364,8 @@ fn draw_component(vm: &mut Vm<'_>, o: ObjId, canvas_obj: ObjId, screen: Screen, 
     }
     let r = layout(vm, o, screen);
     store_bounds(vm, o, r);
+    if is_a(vm, o, "GUIVertScrollBar") && (r[2] <= 0.0 || r[3] <= 0.0) { return; }
+    if is_a(vm, o, "Tab_OptionsSoundVid") { prepare_video_options(vm, o); }
     call_delegate(vm, o, "OnPreDraw", &mut [Value::Object(Some(canvas_obj))]);
     let tiles_before = world(vm).canvas.tiles.len();
     let handled = call_delegate(vm, o, "OnDraw", &mut [Value::Object(Some(canvas_obj))]).as_bool();
@@ -383,7 +414,7 @@ fn draw_component(vm: &mut Vm<'_>, o: ObjId, canvas_obj: ObjId, screen: Screen, 
                 let just = get(vm, o, "TextAlign").as_byte();
                 draw_text(vm, font, &caption, r, just, color);
             }
-        } else if is_a(vm, o, "GUIButton") {
+        } else if is_a(vm, o, "GUIButton") && !is_a(vm, o, "GUIEditBox") {
             let state = get(vm, o, "MenuState").as_byte();
             if let Some(style) = get(vm, o, "Style").as_obj() {
                 style_draw(vm, style, state, r);
@@ -495,6 +526,9 @@ fn hit(vm: &mut Vm<'_>, o: ObjId, x: f32, y: f32) -> Option<ObjId> {
     if !get(vm, o, "bVisible").as_bool() {
         return None;
     }
+    if is_a(vm, o, "GUIVertScrollBar") && indexed(vm, o, "Bounds", 2).as_float() <= indexed(vm, o, "Bounds", 0).as_float() {
+        return None;
+    }
     if let Value::Array(children) = get(vm, o, "Controls") {
         let mut kids: Vec<(f32, ObjId)> = children.iter().filter_map(Value::as_obj).map(|c| (0.0, c)).collect();
         for k in &mut kids {
@@ -601,6 +635,11 @@ pub fn mouse_button(vm: &mut Vm<'_>, pressed: bool) {
             return;
         }
         set(vm, over, "MenuState", Value::Byte(MSAT_PRESSED));
+        if is_a(vm, over, "GUIVertGripButton")
+            && let Some(owner) = get(vm, over, "MenuOwner").as_obj()
+        {
+            call_method(vm, owner, "GripClick");
+        }
         call_delegate(vm, over, "OnMousePressed", &mut [Value::Object(Some(over)), Value::Bool(false)]);
         // A slider jumps to where it was pressed.
         if is_a(vm, over, "GUISlider") {
@@ -622,6 +661,31 @@ pub fn mouse_button(vm: &mut Vm<'_>, pressed: bool) {
             }
         }
     }
+}
+
+/// Scroll the open dropdown under the pointer. The game loop keeps wheel events
+/// in the GUI while a menu is open, rather than running gameplay wheel bindings.
+pub fn mouse_wheel(vm: &mut Vm<'_>, delta: f32) -> bool {
+    if delta == 0.0 { return false; }
+    let Some(gui) = world(vm).viewport.gui else { return false };
+    let Some(page) = top_page(vm) else { return false };
+    let (x, y) = (get(vm, gui, "MouseX").as_float(), get(vm, gui, "MouseY").as_float());
+    let mut combos = Vec::new();
+    open_combos(vm, page, &mut combos, 0);
+    for combo in combos {
+        let Some(popup) = get(vm, combo, "MyListBox").as_obj() else { continue };
+        let Some(list) = get(vm, combo, "List").as_obj() else { continue };
+        let b: Vec<f32> = (0..4).map(|i| indexed(vm, popup, "Bounds", i).as_float()).collect();
+        if x >= b[0] && x < b[2] && y >= b[1] && y < b[3] {
+            let count = list_items(vm, list).len();
+            let rows = list_rows(vm, list, count);
+            let top = get(vm, list, "Top").as_int();
+            let step = if delta > 0.0 { -1 } else { 1 };
+            set(vm, list, "Top", Value::Int((top + step).clamp(0, count.saturating_sub(rows) as i32)));
+            return true;
+        }
+    }
+    false
 }
 
 /// Runs a script function of an object that takes no arguments.
@@ -848,8 +912,7 @@ pub fn register(vm: &mut Vm<'_>) {
         Ok(Value::Empty)
     });
     vm.register("GUIController.GetCurrentRes", |vm, _this, _a| {
-        let (w, h) = world(vm).canvas.object.map(|c| (get(vm, c, "SizeX").as_int(), get(vm, c, "SizeY").as_int())).unwrap_or((800, 600));
-        Ok(Value::Str(format!("{}x{}", w.max(640), h.max(480))))
+        Ok(Value::Str(world(vm).display.current.resolution()))
     });
     vm.register("GUIController.GetMainMenuClass", |_vm, _this, _a| Ok(Value::Str("HGame.HPPageFrontend".into())));
     // From GUIComponent's shipped timer properties; NOT yet verified against GUI.dll.
@@ -944,6 +1007,9 @@ fn draw_list(vm: &mut Vm<'_>, o: ObjId, r: [f32; 4], screen: Screen) {
     // A row is as high as the box is for its items (one box height each when the list is a combo box's drop-down).
     let rows = list_rows(vm, o, count);
     let row_h = r[3] / rows as f32;
+    set(vm, o, "ItemsPerPage", Value::Int(rows as i32));
+    set(vm, o, "ItemHeight", Value::Int(row_h.round().max(1.0) as i32));
+    set(vm, o, "ItemWidth", Value::Int(r[2].round() as i32));
     let selected = get(vm, o, "Index").as_int();
     let top = get(vm, o, "Top").as_int().max(0) as usize;
     for (n, text) in items.iter().enumerate().skip(top).take(rows) {
@@ -972,6 +1038,37 @@ fn list_rows(vm: &mut Vm<'_>, o: ObjId, count: usize) -> usize {
         owner = get(vm, m, "MenuOwner").as_obj().filter(|&x| x != m);
     }
     if limit > 0 { count.min(limit as usize) } else { count }
+}
+
+/// Extend the retail menu's five fixed display modes with the platform's modes.
+/// The wgpu renderer uses 32-bit colour; keep that selector accurate and readable.
+fn prepare_video_options(vm: &mut Vm<'_>, page: ObjId) {
+    if let Some(combo) = get(vm, page, "cbColorDepth").as_obj()
+        && let Some(list) = get(vm, combo, "List").as_obj()
+    {
+        let colour = indexed(vm, page, "BitDepthText", 1).as_str().to_string();
+        if list_items(vm, list) != [colour.clone()] {
+            call_method(vm, list, "Clear");
+            call_method_with(vm, combo, "AddItem", &mut [Value::Str(colour.clone())]);
+            call_method_with(vm, combo, "SetText", &mut [Value::Str(colour)]);
+        }
+    }
+    if let Some(combo) = get(vm, page, "cbResolution").as_obj()
+        && let Some(list) = get(vm, combo, "List").as_obj()
+    {
+        let modes = world(vm).display.modes.clone();
+        let items = list_items(vm, list);
+        let selected = get(vm, combo, "Edit").as_obj().map(|e| get(vm, e, "TextStr").as_str().to_string()).unwrap_or_default();
+        let mut added = false;
+        for (width, height) in modes {
+            let text = format!("{width}x{height}");
+            if !items.contains(&text) {
+                call_method_with(vm, combo, "AddItem", &mut [Value::Str(text)]);
+                added = true;
+            }
+        }
+        if added { call_method_with(vm, combo, "SetText", &mut [Value::Str(selected)]); }
+    }
 }
 
 /// The script class name of the topmost open menu page (`HPPageFrontEnd`), when a menu is up.
