@@ -270,14 +270,17 @@ pub fn apply(vm: &mut Vm<'_>, pc: ObjId, dt: f32) {
         let cur = get(vm, pc, &name).as_int() as u8;
         set(vm, pc, &name, Value::Byte(cur.wrapping_add(1)));
     }
+    // Execs can open the Input menu (Escape -> ShowMenu), which queries and
+    // changes bindings synchronously. Return the live table before calling any
+    // script, so it neither sees an empty table nor loses changes afterwards.
+    let mut input = input;
+    input.pressed.clear();
+    input.released.clear();
+    input.mouse = (0.0, 0.0);
+    world(vm).input = input;
     for cmd in execs {
         exec(vm, pc, &cmd);
     }
-    let w = world(vm);
-    w.input = input;
-    w.input.pressed.clear();
-    w.input.released.clear();
-    w.input.mouse = (0.0, 0.0);
 }
 
 /// The input properties a script reads after `PlayerTick`: zero again, so actors that tick later this frame
