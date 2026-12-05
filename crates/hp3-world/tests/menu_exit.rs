@@ -1,13 +1,8 @@
 //! HP3_TEST_ROOT=/path/to/game cargo test -p hp3-world --test menu_exit -- --ignored
-use std::path::PathBuf;
-use hp3_package::PackageSet;
+mod common;
+use common::TestGame;
 use hp3_script::{ClassDb, ObjId, Value, Vm};
 use hp3_world::{canvas, get, gui, world};
-
-struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
-}
 
 fn control(vm: &mut Vm<'_>, owner: ObjId, name: &str) -> ObjId {
     get(vm, owner, name).as_obj().unwrap_or_else(|| panic!("missing {name}"))
@@ -33,21 +28,12 @@ fn top(vm: &mut Vm<'_>, class: &str) -> ObjId {
 #[test]
 #[ignore = "requires HP3_TEST_ROOT pointing to retail data"]
 fn options_exit_returns_to_frontend_and_quit_still_exits() {
-    let root = PathBuf::from(std::env::var_os("HP3_TEST_ROOT").expect("set HP3_TEST_ROOT"));
-    let scratch = Scratch(std::env::temp_dir().join(format!("hp3-menu-exit-{}", std::process::id())));
-    let system = scratch.0.join("System");
-    std::fs::create_dir_all(&system).unwrap();
-    let original = hp3_core::Config::load(&root);
-    for entry in std::fs::read_dir(&original.system).unwrap().flatten() {
-        if matches!(entry.file_name().to_string_lossy().to_ascii_lowercase().as_str(), "default.ini" | "user.ini" | "defuser.ini") {
-            std::fs::copy(entry.path(), system.join(entry.file_name())).unwrap();
-        }
-    }
-    let set = PackageSet::open(&root).unwrap();
+    let game = TestGame::from_env();
+    let set = game.packages();
     let mut db = ClassDb::new(&set);
     db.load_all_classes();
     let mut vm = Vm::new(db);
-    hp3_world::load(&mut vm, &set.get("HP_preamble").unwrap(), hp3_core::Config::load(&scratch.0)).unwrap();
+    hp3_world::load(&mut vm, &set.get("HP_preamble").unwrap(), game.config()).unwrap();
     let pc = world(&mut vm).player.unwrap();
 
     // Enter through the real front-end button: opening a page directly misses

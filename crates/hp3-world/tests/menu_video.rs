@@ -1,13 +1,8 @@
 //! HP3_TEST_ROOT=/path/to/game cargo test -p hp3-world --test menu_video -- --ignored
-use std::path::PathBuf;
-use hp3_package::PackageSet;
+mod common;
+use common::TestGame;
 use hp3_script::{ClassDb, ObjId, Value, Vm};
 use hp3_world::{canvas, display::{self, Mode}, get, gui, interactions, world};
-
-struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
-}
 
 fn object(vm: &mut Vm<'_>, owner: ObjId, name: &str) -> ObjId { get(vm, owner, name).as_obj().unwrap() }
 fn bounds(vm: &mut Vm<'_>, o: ObjId) -> [f32; 4] {
@@ -68,21 +63,12 @@ fn assert_centered(vm: &mut Vm<'_>, edit: ObjId) {
 #[test]
 #[ignore = "requires HP3_TEST_ROOT pointing to retail data"]
 fn resolution_choices_render_apply_revert_and_persist() {
-    let root = PathBuf::from(std::env::var_os("HP3_TEST_ROOT").expect("set HP3_TEST_ROOT"));
-    let scratch = Scratch(std::env::temp_dir().join(format!("hp3-menu-video-{}", std::process::id())));
-    let system = scratch.0.join("System");
-    std::fs::create_dir_all(&system).unwrap();
-    let original = hp3_core::Config::load(&root);
-    for entry in std::fs::read_dir(&original.system).unwrap().flatten() {
-        if matches!(entry.file_name().to_string_lossy().to_ascii_lowercase().as_str(), "default.ini" | "user.ini" | "defuser.ini") {
-            std::fs::copy(entry.path(), system.join(entry.file_name())).unwrap();
-        }
-    }
-    let set = PackageSet::open(&root).unwrap();
+    let game = TestGame::from_env();
+    let set = game.packages();
     let mut db = ClassDb::new(&set);
     db.load_all_classes();
     let mut vm = Vm::new(db);
-    hp3_world::load(&mut vm, &set.get("HP_preamble").unwrap(), hp3_core::Config::load(&scratch.0)).unwrap();
+    hp3_world::load(&mut vm, &set.get("HP_preamble").unwrap(), game.config()).unwrap();
     let original_mode = Mode { width: 1280, height: 720, fullscreen: false };
     display::configure(&mut vm, original_mode, vec![(640,480), (800,600), (1024,768), (1280,720), (1280,800), (1280,1024),
         (1366,768), (1600,900), (1920,1080), (1920,1200), (2560,1440), (3840,2160)]);
@@ -125,7 +111,7 @@ fn resolution_choices_render_apply_revert_and_persist() {
     let accept = object(&mut vm, confirm, "btnAccept");
     click(&mut vm, accept);
     display::save_confirmed(&mut vm);
-    let saved = hp3_core::Config::load(&scratch.0);
+    let saved = game.config();
     assert_eq!(saved.get(hp3_world::settings::DISPLAY, "NativeVideoMode"), Some("640x480x32w"));
 
     // Changing only window mode must enable Apply and retain the same resolution.
@@ -139,7 +125,7 @@ fn resolution_choices_render_apply_revert_and_persist() {
     let accept = object(&mut vm, confirm, "btnAccept");
     click(&mut vm, accept);
     display::save_confirmed(&mut vm);
-    assert_eq!(hp3_core::Config::load(&scratch.0).get(hp3_world::settings::DISPLAY, "NativeVideoMode"), Some("640x480x32f"));
+    assert_eq!(game.config().get(hp3_world::settings::DISPLAY, "NativeVideoMode"), Some("640x480x32f"));
 
     select(&mut vm, colours, "Windowed");
     click(&mut vm, apply);

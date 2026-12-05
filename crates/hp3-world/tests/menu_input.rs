@@ -1,16 +1,11 @@
 //! Exercises the retail menu scripts without a window or changes to the install.
 //! HP3_TEST_ROOT=/path/to/game cargo test -p hp3-world --test menu_input -- --ignored
 
-use std::path::PathBuf;
+mod common;
+use common::TestGame;
 
-use hp3_package::PackageSet;
 use hp3_script::{ClassDb, ObjId, Vm};
 use hp3_world::{canvas, get, gui, interactions, world};
-
-struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
-}
 
 fn control(vm: &mut Vm<'_>, page: ObjId, name: &str) -> ObjId {
     get(vm, page, name).as_obj().unwrap_or_else(|| panic!("missing {name}"))
@@ -35,22 +30,12 @@ fn press(vm: &mut Vm<'_>, key: u8) {
 #[test]
 #[ignore = "requires HP3_TEST_ROOT pointing to the user's retail game data"]
 fn restore_capture_and_restart_with_retail_scripts() {
-    let root = PathBuf::from(std::env::var_os("HP3_TEST_ROOT").expect("set HP3_TEST_ROOT"));
-    let scratch = Scratch(std::env::temp_dir().join(format!("hp3-menu-input-{}", std::process::id())));
-    let system = scratch.0.join("System");
-    std::fs::create_dir_all(&system).unwrap();
-    let original = hp3_core::Config::load(&root);
-    for entry in std::fs::read_dir(&original.system).unwrap().flatten() {
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if matches!(name.as_str(), "default.ini" | "user.ini" | "defuser.ini") {
-            std::fs::copy(entry.path(), system.join(entry.file_name())).unwrap();
-        }
-    }
+    let game = TestGame::from_env();
+    let defaults = game.config();
     // Reproduce the broken restore and accidental mouse assignment.
-    std::fs::write(system.join("hp3-settings.ini"), "[Engine.Input]\nW=\nA=\nS=\nD=\nLeftMouse=TURNLEFT\n").unwrap();
-    let config = hp3_core::Config::load(&scratch.0);
-    let defaults = original;
-    let set = PackageSet::open(&root).unwrap();
+    std::fs::write(game.path().join("System/hp3-settings.ini"), "[Engine.Input]\nW=\nA=\nS=\nD=\nLeftMouse=TURNLEFT\n").unwrap();
+    let config = game.config();
+    let set = game.packages();
     let mut db = ClassDb::new(&set);
     db.load_all_classes();
     let mut vm = Vm::new(db);
@@ -86,12 +71,12 @@ fn restore_capture_and_restart_with_retail_scripts() {
     click(&mut vm, jump);
     gui::key(&mut vm, 2, 1, 0.0);
     assert!(world(&mut vm).input.binding("RightMouse").to_ascii_lowercase().contains("jump"));
-    let reloaded = hp3_world::input::Input::from_config(&hp3_core::Config::load(&scratch.0));
+    let reloaded = hp3_world::input::Input::from_config(&game.config());
     assert!(reloaded.binding("I").eq_ignore_ascii_case("MoveForward"));
     assert!(reloaded.binding("RightMouse").to_ascii_lowercase().contains("jump"));
     click(&mut vm, reset);
     assert_eq!(world(&mut vm).input.binding("I"), "");
-    let reloaded = hp3_world::input::Input::from_config(&hp3_core::Config::load(&scratch.0));
+    let reloaded = hp3_world::input::Input::from_config(&game.config());
     assert_eq!(reloaded.binding("W"), "MoveForward");
     assert_eq!(reloaded.binding("LeftMouse"), "Fire");
     let back = control(&mut vm, page, "ButtonBack");
