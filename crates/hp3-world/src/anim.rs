@@ -1337,10 +1337,15 @@ pub fn register(vm: &mut Vm<'_>) {
             let ch = channel_mut(vm, o, ci);
             ch.frame = frame.clamp(0.0, f);
             ch.rate = 0.0;
+            ch.playing = false;
             ch.from = None;
             ch.tween_total = 0.0;
             ch.tween_t = 0.0;
             ch.tween_only = false;
+            // A frozen channel will never reach its end. Release FinishAnim
+            // without sending AnimEnd, so a cast fade cannot strand the pawn
+            // in a throw state that shares the same channel.
+            wake_anim_waiters(vm, o, ci);
         }
         Ok(Value::Empty)
     });
