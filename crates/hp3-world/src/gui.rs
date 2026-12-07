@@ -15,6 +15,7 @@ use crate::{get, set, world};
 pub const MSAT_BLURRY: u8 = 0;
 pub const MSAT_WATCHED: u8 = 1;
 pub const MSAT_PRESSED: u8 = 3;
+pub const MSAT_DISABLED: u8 = 4;
 
 /// Property flag of components a page creates from its templates (`automated`).
 const CPF_AUTOMATED: u32 = 0x8000_0000;
@@ -529,12 +530,21 @@ pub fn tick(vm: &mut Vm<'_>, dt: f32) {
 /// strGameMenuSave, but the options-only OnOpen returns before consuming it.
 fn finish_options_exit(vm: &mut Vm<'_>) {
     let Some(pc) = world(vm).player else { return };
-    if !get(vm, pc, "bOptionsMenuOnly").as_bool()
-        || !get(vm, pc, "strGameMenuSave").as_str().eq_ignore_ascii_case("HGame.HPPageFrontEnd")
-    {
+    if !get(vm, pc, "bOptionsMenuOnly").as_bool() {
         return;
     }
     let Some(page) = top_page(vm).filter(|&p| is_a(vm, p, "HPPageMainMenu")) else { return };
+    // Keep the existing Exit-to-Main-Menu compatibility path available now that
+    // mouse input respects disabled states. The shipped options-only OnOpen
+    // disables buttonQuit along with the gameplay tabs, although it stays visible.
+    if let Some(exit) = get(vm, page, "buttonQuit").as_obj()
+        && get(vm, exit, "MenuState").as_byte() == MSAT_DISABLED
+    {
+        change_state(vm, exit, MSAT_BLURRY);
+    }
+    if !get(vm, pc, "strGameMenuSave").as_str().eq_ignore_ascii_case("HGame.HPPageFrontEnd") {
+        return;
+    }
     let Some(gui) = world(vm).viewport.gui else { return };
     let previous_is_front = match get(vm, gui, "MenuStack") {
         Value::Array(pages) => pages.iter().rev().nth(1).and_then(Value::as_obj).is_some_and(|p| is_a(vm, p, "HPPageFrontend")),
@@ -555,7 +565,10 @@ fn finish_options_exit(vm: &mut Vm<'_>) {
 
 /// The topmost component under the cursor that takes input, searching the top page.
 fn hit(vm: &mut Vm<'_>, o: ObjId, x: f32, y: f32) -> Option<ObjId> {
-    if !get(vm, o, "bVisible").as_bool() {
+    // The retail folio/detail scripts disable unavailable cards with state 4.
+    // Disabled controls keep their placeholder style and cannot become watched.
+    // From shipped scripts; NOT verified against GUI.dll.
+    if !get(vm, o, "bVisible").as_bool() || get(vm, o, "MenuState").as_byte() == MSAT_DISABLED {
         return None;
     }
     if is_a(vm, o, "GUIVertScrollBar") && indexed(vm, o, "Bounds", 2).as_float() <= indexed(vm, o, "Bounds", 0).as_float() {
@@ -614,7 +627,7 @@ pub fn mouse_move(vm: &mut Vm<'_>, x: f32, y: f32) {
     let over = hit_top(vm, page, x, y);
     if prev != over {
         if let Some(p) = prev
-            && get(vm, p, "MenuState").as_byte() != MSAT_PRESSED
+            && !matches!(get(vm, p, "MenuState").as_byte(), MSAT_PRESSED | MSAT_DISABLED)
         {
             change_state(vm, p, MSAT_BLURRY);
         }
@@ -659,6 +672,10 @@ pub fn mouse_button(vm: &mut Vm<'_>, pressed: bool) {
         close_popups(vm, page, over);
     }
     let Some(over) = over else { return };
+    // Scripts can disable an active control before the next mouse event.
+    if !get(vm, over, "bVisible").as_bool() || get(vm, over, "MenuState").as_byte() == MSAT_DISABLED {
+        return;
+    }
     if pressed {
         // Focus must reach the owning page before its key delegate runs. Binding buttons
         // start polling on a mouse press; the matching release must not bind LeftMouse.
@@ -770,7 +787,7 @@ fn hit_top(vm: &mut Vm<'_>, page: ObjId, x: f32, y: f32) -> Option<ObjId> {
         if let Some(l) = list {
             let b: Vec<f32> = (0..4).map(|i| indexed(vm, l, "Bounds", i).as_float()).collect();
             if x >= b[0] && x < b[2] && y >= b[1] && y < b[3] {
-                return Some(l);
+                return hit(vm, l, x, y);
             }
         }
     }
