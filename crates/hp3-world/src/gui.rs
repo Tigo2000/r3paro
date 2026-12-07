@@ -402,10 +402,10 @@ fn draw_component(vm: &mut Vm<'_>, o: ObjId, canvas_obj: ObjId, screen: Screen, 
             let font_name = get(vm, o, "TextFont").as_str().to_string();
             if let Some(font) = menu_font(vm, &font_name, screen.w) {
                 let mut color = color_of(&get(vm, o, "TextColor"));
-                // The tabbed menus use pale parchment. Generic GUILabel defaults are white;
+                // The tabbed menus and shop use pale parchment. Generic GUILabel defaults are white;
                 // keep explicitly coloured labels, but give neutral light labels readable ink.
                 // Local accessibility adjustment; NOT verified against GUI.dll.
-                if top_page(vm).is_some_and(|p| is_a(vm, p, "HPPageMainMenu"))
+                if top_page(vm).is_some_and(|p| is_a(vm, p, "HPPageMainMenu") || is_a(vm, p, "HPPageVendor"))
                     && color[..3].iter().all(|&c| c >= 180)
                     && color[0].abs_diff(color[1]) < 20 && color[1].abs_diff(color[2]) < 20
                 {
