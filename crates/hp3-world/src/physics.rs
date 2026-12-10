@@ -873,14 +873,11 @@ fn walk(vm: &mut Vm<'_>, a: ObjId, dt: f32) {
             Some(floor) => {
                 let loc = vec(&get(vm, a, "Location"));
                 set(vm, a, "Floor", value(floor.normal));
-                if sliding && is_player_pawn(vm, a) {
-                    let z = vec(&get(vm, a, "Location")).z;
-                    SLIDE_GROUND_Z.with(|g| g.set(z));
-                }
                 let drop = (MAX_STEP_HEIGHT + 2.0) * floor.time;
                 if drop > 0.5 {
                     set(vm, a, "Location", value(loc - Vec3::Z * (drop - 0.5)));
                 }
+                landed_on_track(vm, a);
                 let before = get(vm, a, "Base").as_obj();
                 if before != floor.actor {
                     // Standing on (or stepping off) another pawn is told to both (a Bundimun hears `PawnLandedOnMe`).
@@ -1400,9 +1397,23 @@ fn fell_out_of_world(vm: &mut Vm<'_>, a: ObjId) -> bool {
     true
 }
 
-thread_local! {
-    /// The height a sliding player last stood on the track at.
-    static SLIDE_GROUND_Z: std::cell::Cell<f32> = const { std::cell::Cell::new(f32::NEG_INFINITY) };
+/// Recover the height-based off-track fallback when the hero reaches the ice again.
+/// The retail controller clears bFlewOffTrack on an ice material trace; our traces
+/// do not return materials, so a supported floor inside a slide volume supplies
+/// that recovery. A normal drop on the second Glacius slide exceeds 400 units
+/// before landing and must not leave the checkpoint-reset timer armed.
+fn landed_on_track(vm: &mut Vm<'_>, a: ObjId) {
+    if !get(vm, a, "bIsSliding").as_bool() || !is_player_pawn(vm, a) {
+        return;
+    }
+    let z = vec(&get(vm, a, "Location")).z;
+    world(vm).slide_ground = Some((a, z));
+    if let Some(volume) = get(vm, a, "PhysicsVolume").as_obj()
+        && crate::is_sliding_volume(vm, volume)
+        && let Some(pc) = get(vm, a, "Controller").as_obj()
+    {
+        set(vm, pc, "bFlewOffTrack", Value::Bool(false));
+    }
 }
 
 /// A sliding hero that falls far below the track and is not in a jump the level made for it has left the track: the game
@@ -1410,12 +1421,13 @@ thread_local! {
 /// `SlideLeaveTrackDieTimeout`, sends the player back to the last telepit. The game sets the mark itself when the surface
 /// next to the player is of the off-track kind (a material read by a trace), which the engine's traces do not give.
 fn left_the_track(vm: &mut Vm<'_>, a: ObjId) {
-    if !get(vm, a, "bIsSliding").as_bool() || !is_player_pawn(vm, a) {
-        SLIDE_GROUND_Z.with(|z| z.set(f32::NEG_INFINITY));
+    // Falling pickups and creatures must not erase the hero's track history.
+    if !is_player_pawn(vm, a) || !get(vm, a, "bIsSliding").as_bool() {
         return;
     }
     let z = vec(&get(vm, a, "Location")).z;
-    let ground = SLIDE_GROUND_Z.with(std::cell::Cell::get);
+    let Some((pawn, ground)) = world(vm).slide_ground else { return };
+    if pawn != a { return; }
     if z > ground - 400.0 {
         // Not far below the track yet (a jump the level planned stays within this).
         return;
@@ -1566,6 +1578,7 @@ fn fall(vm: &mut Vm<'_>, a: ObjId, dt: f32) {
         }
         if landing.z >= min_floor_z(vm, a) {
             let hit = Hit { normal: landing, ..hit };
+            landed_on_track(vm, a);
             // Lands with the speed it really came down at (when it moved far enough to tell).
             if !get(vm, a, "bJustTeleported").as_bool() && hit.time > 0.1 && hit.time * tick > 0.003 {
                 let v = (vec(&get(vm, a, "Location")) - from) / (tick * hit.time);
@@ -2129,6 +2142,11 @@ fn moving_brush(vm: &mut Vm<'_>, a: ObjId, dt: f32) {
 
 /// Prepares a frame's physics: the blocking actors' boxes.
 pub fn begin_frame(vm: &mut Vm<'_>) {
+    if let Some((pawn, _)) = world(vm).slide_ground
+        && (!is_player_pawn(vm, pawn) || !get(vm, pawn, "bIsSliding").as_bool())
+    {
+        world(vm).slide_ground = None;
+    }
     refresh_actor_boxes(vm);
     let s = Slots::get(vm);
     world(vm).phys_slots = Some(s);

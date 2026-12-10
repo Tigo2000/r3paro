@@ -97,6 +97,8 @@ pub struct World {
     pub debug_air_speed: Option<f32>,
     /// Property slots the per-tick physics loop reads, found once per frame.
     pub phys_slots: Option<physics::Slots>,
+    /// Last supported slide height of the controlled pawn, private to this level.
+    pub(crate) slide_ground: Option<(ObjId, f32)>,
     /// Which classes are controllers (remembered, the per-actor loop asks every tick).
     pub controller_classes: HashMap<hp3_script::StructId, bool>,
     /// A level switch asked for and due (`Level.NextURL`).
@@ -700,6 +702,7 @@ pub fn load_with(vm: &mut Vm<'_>, map: &Rc<Package>, config: hp3_core::Config, t
         particles: Default::default(),
         debug_air_speed: None,
         phys_slots: None,
+        slide_ground: None,
         controller_classes: Default::default(),
         tick_profile: Default::default(),
         scenery_classes: Default::default(),
