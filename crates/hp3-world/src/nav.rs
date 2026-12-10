@@ -216,11 +216,18 @@ fn find_path(vm: &mut Vm<'_>, controller: ObjId, goal_at: Vec3, goal: Option<Obj
     }
     set(vm, controller, "RouteGoal", Value::Object(goal.or(path.last().copied())));
     set(vm, controller, "RouteDist", Value::Float(dist));
-    // A node the pawn already stands on is skipped.
-    let radius = get(vm, pawn, "CollisionRadius").as_float().max(16.0);
+    // Skip an entry node that MoveToward already considers reached. A smaller
+    // threshold here sends the pawn back to the same node after every successful
+    // move, so a scripted route can repeat forever without advancing.
     let first = path[0];
-    let at_first = vec(&get(vm, first, "Location")).truncate().distance(from.truncate()) < radius;
+    let at_first = vec(&get(vm, first, "Location")).truncate().distance(from.truncate()) <= move_reach(vm, pawn, Some(first));
     Some(if at_first && path.len() > 1 { path[1] } else { first })
+}
+
+fn move_reach(vm: &mut Vm<'_>, pawn: ObjId, target: Option<ObjId>) -> f32 {
+    let radius = get(vm, pawn, "CollisionRadius").as_float().max(8.0) * 0.5;
+    let target_radius = target.map(|t| get(vm, t, "CollisionRadius").as_float()).unwrap_or(0.0);
+    (radius + target_radius).max(8.0)
 }
 
 /// Starts a move. `focus` is what the pawn looks at on the way (the move target itself when none is given);
@@ -305,10 +312,9 @@ pub fn tick_controller(vm: &mut Vm<'_>, only: ObjId, dt: f32) {
                 if !flying {
                     delta.z = 0.0;
                 }
-                let target_radius = m.target.map(|t| get(vm, t, "CollisionRadius").as_float()).unwrap_or(0.0);
-                let reach = get(vm, p, "CollisionRadius").as_float().max(8.0) * 0.5 + target_radius;
-                if delta.length() <= reach.max(8.0) || m.timer <= 0.0 {
-                    arrived = delta.length() <= reach.max(8.0);
+                let reach = move_reach(vm, p, m.target);
+                if delta.length() <= reach || m.timer <= 0.0 {
+                    arrived = delta.length() <= reach;
                     if !arrived && crate::envc::var_os("HP3_MOVE_DEBUG").is_some() {
                         eprintln!("move fail: pawn {} at {at} dest {dest} dist {:.1} reach {:.1} speed {:?} ground {:?} phys {}", hp3_script::natives::object_path(vm, p), delta.length(), reach, get(vm, p, "Velocity"), get(vm, p, "GroundSpeed"), get(vm, p, "Physics").as_byte());
                     }

@@ -677,10 +677,12 @@ pub fn mouse_button(vm: &mut Vm<'_>, pressed: bool) {
         return;
     }
     if pressed {
-        // Focus must reach the owning page before its key delegate runs. Binding buttons
-        // start polling on a mouse press; the matching release must not bind LeftMouse.
+        // The input-options binding buttons use raw key events to capture mouse
+        // bindings. Other controls use mouse callbacks: the hippogriff page and
+        // its course buttons consume every key without handling mouse clicks.
+        // From shipped GUI scripts; NOT verified against GUI.dll.
         call_method_with(vm, over, "SetFocus", &mut [Value::Object(None)]);
-        if key(vm, 1, 1, 0.0) {
+        if top_page(vm).is_some_and(|page| is_a(vm, page, "Tab_OptionsInput")) && key(vm, 1, 1, 0.0) {
             return;
         }
         set(vm, over, "MenuState", Value::Byte(MSAT_PRESSED));
