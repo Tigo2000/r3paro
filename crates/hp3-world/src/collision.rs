@@ -76,8 +76,8 @@ pub struct Collision {
     /// Static meshes that have a simple collision model, already placed in the world, and the cells they cover.
     mesh_models: Vec<MeshModel>,
     modeled: HashMap<ObjId, (bool, bool)>,
-    /// Actors whose static triangles, volumes or models are baked into the level but whose collision the game has
-    /// turned off since (`SetCollision`, a destroyed actor): they are not traced against until it is on again.
+    /// Actors whose collision the game has turned off (`SetCollision`, a destroyed actor): their baked shapes
+    /// and per-frame actor boxes are not traced against until it is on again.
     inactive: std::collections::HashSet<ObjId>,
     /// Who the baked shapes of an actor stop: (other actors, players). An actor not listed stops both.
     blocks: HashMap<ObjId, (bool, bool)>,
@@ -665,7 +665,7 @@ impl Collision {
         }
         let as_player = self.player_mover || (ignore.is_some() && ignore == self.animal_player);
         for b in self.actors.iter().filter(|_| actors && !self.passes_actors) {
-            if Some(b.actor) == ignore || (b.owner.is_some() && b.owner == ignore) || (self.mover_owner.is_some() && self.mover_owner == Some(b.actor)) || !(if as_player { b.blocks_players } else { b.blocks_actors }) {
+            if Some(b.actor) == ignore || self.inactive.contains(&b.actor) || (b.owner.is_some() && b.owner == ignore) || (self.mover_owner.is_some() && self.mover_owner == Some(b.actor)) || !(if as_player { b.blocks_players } else { b.blocks_actors }) {
                 continue;
             }
             if let Some(h) = box_trace(b, start, end, extent) {
@@ -791,7 +791,7 @@ impl Collision {
         self.blocks.insert(actor, (actors, players));
     }
 
-    /// Turns the baked collision of an actor off or on.
+    /// Turns an actor's collision off or on, including its cached actor box.
     pub fn set_active(&mut self, actor: ObjId, active: bool) {
         if active {
             self.inactive.remove(&actor);

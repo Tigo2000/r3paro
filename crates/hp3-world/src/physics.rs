@@ -148,6 +148,30 @@ impl Slots {
 
 /// Moves `a` by `delta`, stopping at the first hit. Returns the hit.
 pub fn move_actor(vm: &mut Vm<'_>, a: ObjId, delta: Vec3) -> Option<Hit> {
+    let mut remaining = 1.0;
+    // Bump can collect and destroy an obstacle (ChocolateFrog). Finish the
+    // unused move instead of passing its obsolete hit to step-up or landing.
+    // Bound retries in case scripts keep creating new obstacles on contact.
+    for _ in 0..8 {
+        let mut hit = move_actor_once(vm, a, delta * remaining)?;
+        if vm.db.objects.get(a).deleted {
+            return None;
+        }
+        if !hit.actor.is_some_and(|other| vm.db.objects.get(other).deleted) {
+            hit.time = 1.0 - remaining * (1.0 - hit.time);
+            return Some(hit);
+        }
+        // A callback that relocated the mover owns its new position; do not
+        // apply the old movement's remainder there.
+        if (vec(&get(vm, a, "Location")) - hit.location).length_squared() > 1e-4 {
+            return None;
+        }
+        remaining *= 1.0 - hit.time;
+    }
+    None
+}
+
+fn move_actor_once(vm: &mut Vm<'_>, a: ObjId, delta: Vec3) -> Option<Hit> {
     if delta.length_squared() < 1e-8 {
         return None;
     }
